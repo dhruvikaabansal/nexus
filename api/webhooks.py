@@ -12,7 +12,7 @@ import json
 
 from fastapi import APIRouter, HTTPException, Request, status
 from config import get_settings
-from queue.producer import enqueue_event
+from workers.producer import enqueue_event
 from utils.logger import get_logger
 
 router = APIRouter()
