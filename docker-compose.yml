@@ -8,7 +8,7 @@ services:
       - "6379:6379"
     volumes:
       - redis_data:/data
-    command: redis-server --appendonly yes   # persist to disk
+    command: redis-server --appendonly yes # persist to disk
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -38,7 +38,7 @@ services:
   # ─── Queue Consumer (Agent Worker) ────────────────────────────────────────
   nexus-worker:
     build: .
-    command: python -m queue.consumer
+    command: python -m workers.consumer
     env_file: .env
     depends_on:
       redis:
@@ -50,7 +50,7 @@ services:
   # ─── Watchdog (Failure Recovery) ──────────────────────────────────────────
   nexus-watchdog:
     build: .
-    command: python -m queue.watchdog
+    command: python -m workers.watchdog
     env_file: .env
     depends_on:
       redis:

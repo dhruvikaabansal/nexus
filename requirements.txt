@@ -16,7 +16,7 @@ langchain-mcp-adapters==0.1.0
 
 # Redis
 redis==5.2.1
-aioredis==2.0.1
+
 
 # GitHub
 PyGithub==2.5.0

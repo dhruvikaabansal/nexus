@@ -1,5 +1,5 @@
 import json
-import redis.asyncio as aioredis
+from redis import asyncio as aioredis
 from redis.asyncio import Redis
 from typing import Optional, Any
 from config import get_settings
