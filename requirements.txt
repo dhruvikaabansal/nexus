@@ -26,7 +26,7 @@ httpx==0.28.1
 slack-sdk==3.33.4
 
 # MCP
-mcp==1.2.0
+mcp==1.7.1
 
 # Utilities
 structlog==24.4.0
