@@ -62,7 +62,7 @@ async def github_webhook(request: Request):
     gh_event = request.headers.get("X-GitHub-Event", "")
     delivery_id = request.headers.get("X-GitHub-Delivery", "unknown")
 
-    logger.info("webhook_received", event=gh_event, delivery=delivery_id)
+    logger.info("webhook_received", gh_event=gh_event, delivery=delivery_id)
 
     # ── Route by event type ───────────────────────────────────────────────
     if gh_event == "pull_request":

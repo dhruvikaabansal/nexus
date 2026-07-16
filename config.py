@@ -4,7 +4,7 @@ from functools import lru_cache
 
 class Settings(BaseSettings):
     # LLM
-    anthropic_api_key: str
+    groq_api_key: str
 
     # LangSmith
     langchain_tracing_v2: str = "true"

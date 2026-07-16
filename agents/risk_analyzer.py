@@ -10,7 +10,7 @@ Looks at:
 Outputs a risk_score (1-10) and sends a Slack alert if score >= 7.
 """
 
-from langchain_anthropic import ChatAnthropic
+from langchain_groq import ChatGroq
 from langchain.agents import AgentExecutor, create_react_agent
 from langchain_core.prompts import PromptTemplate
 
@@ -67,9 +67,9 @@ async def run_risk_analyzer_agent(
     memory = AgentMemory(namespace="risk_analyzer")
     prev_score = await memory.recall(f"risk_score:{repo}") or 5
 
-    llm = ChatAnthropic(
-        model="claude-3-5-sonnet-20241022",
-        anthropic_api_key=settings.anthropic_api_key,
+    llm = ChatGroq(
+        model="llama-3.3-70b-versatile",
+        api_key=settings.groq_api_key,
         temperature=0,
     )
 

@@ -6,7 +6,7 @@ standup summary and posts it to Slack. Eliminates the "what did everyone do?"
 meeting and gives remote teams instant async context.
 """
 
-from langchain_anthropic import ChatAnthropic
+from langchain_groq import ChatGroq
 from langchain.agents import AgentExecutor, create_react_agent
 from langchain_core.prompts import PromptTemplate
 import datetime
@@ -55,10 +55,10 @@ Scratchpad: {agent_scratchpad}
 async def run_standup_agent(repo: str) -> dict:
     logger.info("standup_agent_started", repo=repo)
 
-    llm = ChatAnthropic(
-        model="claude-3-5-sonnet-20241022",
-        anthropic_api_key=settings.anthropic_api_key,
-        temperature=0.3,    # slight creativity for natural writing
+    llm = ChatGroq(
+        model="llama-3.3-70b-versatile",
+        api_key=settings.groq_api_key,
+        temperature=0,
     )
 
     tools = [get_recent_commits, get_open_prs, post_standup_to_slack]

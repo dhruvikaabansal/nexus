@@ -14,7 +14,7 @@ Also saves findings to Redis memory so future PRs from the same
 developer get context-aware review ("you made this mistake before too").
 """
 
-from langchain_anthropic import ChatAnthropic
+from langchain_groq import ChatGroq
 from langchain.agents import AgentExecutor, create_react_agent
 from langchain_core.prompts import PromptTemplate
 from langchain_core.messages import HumanMessage
@@ -90,9 +90,9 @@ async def run_pr_review_agent(
     )
 
     # ── Build LLM + agent ─────────────────────────────────────────────────
-    llm = ChatAnthropic(
-        model="claude-3-5-sonnet-20241022",
-        anthropic_api_key=settings.anthropic_api_key,
+    llm = ChatGroq(
+        model="llama-3.3-70b-versatile",
+        api_key=settings.groq_api_key,
         temperature=0,
     )
 

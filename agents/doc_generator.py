@@ -9,7 +9,7 @@ Reads the merged diff and auto-updates/creates documentation:
 This prevents the classic "code changed but docs weren't updated" problem.
 """
 
-from langchain_anthropic import ChatAnthropic
+from langchain_groq import ChatGroq
 from langchain.agents import AgentExecutor, create_react_agent
 from langchain_core.prompts import PromptTemplate
 import datetime
@@ -50,10 +50,10 @@ Scratchpad: {agent_scratchpad}
 async def run_doc_generator_agent(repo: str, pr_number: int) -> dict:
     logger.info("doc_generator_started", repo=repo, pr=pr_number)
 
-    llm = ChatAnthropic(
-        model="claude-3-5-sonnet-20241022",
-        anthropic_api_key=settings.anthropic_api_key,
-        temperature=0.1,
+    llm = ChatGroq(
+        model="llama-3.3-70b-versatile",
+        api_key=settings.groq_api_key,
+        temperature=0,
     )
 
     tools = [get_pr_diff, get_pr_metadata, get_repo_file]
