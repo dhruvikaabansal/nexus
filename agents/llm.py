@@ -1,0 +1,218 @@
+"""
+LLM factory + agent scaffolding shared by all four agents.
+
+Two things live here that used to be copy-pasted into every agent file:
+
+  1. get_llm()          — one place that knows which model we run.
+  2. build_agent()      — constructs a *tool-calling* agent.
+
+Why tool-calling and not ReAct?
+-------------------------------
+ReAct agents serialise a tool call as a single free-text "Action Input"
+string. Every tool in Nexus needs at least two arguments
+(`repo_full_name` AND `pr_number`), which ReAct simply cannot express — the
+parser hands the tool one string and the call fails. Native tool calling
+passes a real JSON object, so multi-argument tools work, and the model no
+longer has to be coaxed into emitting a fragile text format.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any
+
+from langchain.agents import AgentExecutor, create_tool_calling_agent
+from langchain_core.callbacks import AsyncCallbackHandler
+from langchain_core.language_models import BaseChatModel
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain_core.tools import BaseTool
+from langchain_groq import ChatGroq
+
+from config import get_settings
+from utils import events, run_context
+from utils.logger import get_logger
+
+settings = get_settings()
+logger = get_logger(__name__)
+
+_llm: ChatGroq | None = None
+
+
+def get_llm() -> ChatGroq:
+    """
+    Shared Groq client.
+
+    Cached because instantiating a client per agent run leaks connections
+    under load, and every agent uses identical settings.
+    """
+    global _llm
+    if _llm is None:
+        if not settings.groq_api_key:
+            raise RuntimeError(
+                "GROQ_API_KEY is not set. Copy .env.example to .env and fill it in."
+            )
+        _llm = ChatGroq(
+            model=settings.groq_model,
+            api_key=settings.groq_api_key,
+            temperature=settings.llm_temperature,
+        )
+    return _llm
+
+
+class SequentialToolCalling:
+    """
+    Wraps a chat model so that binding tools also disables parallel tool calls.
+
+    Why a wrapper rather than `llm.bind(parallel_tool_calls=False)`:
+    `create_tool_calling_agent` calls `llm.bind_tools(tools)` on whatever it is
+    given. On an already-bound model that call proxies through to the
+    underlying model and returns a *fresh* binding carrying only the tools —
+    silently dropping any kwargs bound earlier. The setting looks applied and
+    isn't. Overriding `bind_tools` puts the kwarg on the same binding as the
+    tools, where it survives.
+
+    Everything else proxies to the wrapped model, so this stays a drop-in.
+    """
+
+    def __init__(self, inner: BaseChatModel):
+        self._inner = inner
+
+    def bind_tools(self, tools, **kwargs):
+        kwargs.setdefault("parallel_tool_calls", False)
+        return self._inner.bind_tools(tools, **kwargs)
+
+    def __getattr__(self, item):
+        return getattr(self._inner, item)
+
+
+def get_agent_llm():
+    """
+    The model used inside an agent loop.
+
+    Parallel tool calling is off. Left on, the model emits every tool call it
+    can think of in one batch — fetch metadata, fetch the diff, read two
+    files, post the review, post to Slack — before seeing a single result. It
+    then receives six results at once, fails to recognise the work as
+    finished, and emits the identical batch again. Observed live: the same
+    review posted to the same PR four times in three seconds.
+
+    Sequential calling means each result arrives before the next decision,
+    which is what the prompts already assume when they say "work in this
+    order". It costs a few extra round trips.
+    """
+    if not settings.sequential_tool_calls:
+        return get_llm()
+    return SequentialToolCalling(get_llm())
+
+
+
+class NexusTraceCallback(AsyncCallbackHandler):
+    """
+    Streams the agent's tool usage onto the Nexus event bus.
+
+    LangSmith already captures traces for offline inspection; this handler
+    exists so the *live dashboard* can show tool calls as they happen, which
+    is what makes the demo legible to a viewer.
+    """
+
+    def __init__(self, agent_name: str):
+        self.agent_name = agent_name
+
+    async def on_tool_start(self, serialized: dict, input_str: str, **kwargs: Any) -> None:
+        await events.publish(
+            events.TOOL_CALL,
+            agent=self.agent_name,
+            tool=(serialized or {}).get("name", "unknown"),
+            args=str(input_str)[:400],
+        )
+
+    async def on_tool_end(self, output: Any, **kwargs: Any) -> None:
+        await events.publish(
+            events.TOOL_RESULT,
+            agent=self.agent_name,
+            preview=str(output)[:400],
+        )
+
+    async def on_tool_error(self, error: BaseException, **kwargs: Any) -> None:
+        await events.publish(
+            events.TOOL_RESULT,
+            agent=self.agent_name,
+            preview=f"ERROR: {error}",
+            error=True,
+        )
+
+
+def build_agent(
+    *,
+    name: str,
+    system_prompt: str,
+    tools: Sequence[BaseTool],
+    max_iterations: int | None = None,
+) -> AgentExecutor:
+    """
+    Build a tool-calling AgentExecutor.
+
+    `system_prompt` may contain `{placeholders}`; they get filled from the
+    dict passed to `executor.ainvoke(...)`.
+    """
+    prompt = ChatPromptTemplate.from_messages(
+        [
+            ("system", system_prompt),
+            ("human", "{input}"),
+            MessagesPlaceholder(variable_name="agent_scratchpad"),
+        ]
+    )
+
+    agent = create_tool_calling_agent(
+        llm=get_agent_llm(), tools=list(tools), prompt=prompt
+    )
+
+    executor = AgentExecutor(
+        agent=agent,
+        tools=list(tools),
+        verbose=settings.app_env == "development",
+        max_iterations=max_iterations or settings.agent_max_iterations,
+        handle_parsing_errors=True,
+        return_intermediate_steps=True,
+    )
+    # Stashed rather than passed to the constructor — see run_agent().
+    executor.metadata = {"nexus_agent": name}
+    return executor
+
+
+async def run_agent(executor: AgentExecutor, agent_name: str, payload: dict) -> str:
+    """
+    Invoke an agent and publish its activity to the event bus.
+
+    The trace callback is passed through the invocation *config*, not the
+    AgentExecutor constructor. Constructor callbacks are treated as `local`
+    by LangChain's callback manager, which means they fire for the chain
+    itself but are never inherited by child runs — so tool calls, the most
+    interesting thing an agent does, would go unrecorded and the dashboard
+    would show nothing between "started" and "finished".
+
+    Returns the agent's text output (empty string if it produced none).
+    """
+    token = run_context.begin_run()
+    try:
+        result = await executor.ainvoke(
+            payload, config={"callbacks": [NexusTraceCallback(agent_name)]}
+        )
+    finally:
+        run_context.end_run(token)
+    output = result.get("output", "")
+    if isinstance(output, list):
+        # Some providers return content blocks rather than a plain string.
+        output = "\n".join(
+            block.get("text", "") if isinstance(block, dict) else str(block)
+            for block in output
+        )
+    steps = len(result.get("intermediate_steps", []))
+    await events.publish(
+        events.AGENT_OUTPUT,
+        agent=agent_name,
+        tool_calls=steps,
+        output=str(output)[:4000],
+    )
+    logger.info("agent_finished", agent=agent_name, tool_calls=steps)
+    return str(output)

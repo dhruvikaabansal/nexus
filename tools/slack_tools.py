@@ -1,85 +1,168 @@
 """
-Slack tools — send messages, alerts, and formatted reports to the team channel.
+Slack tools — how Nexus talks to the team.
+
+Every outbound message is also written to the Nexus outbox, so the dashboard
+shows exactly what the team would see. In demo mode the outbox *is* the
+delivery mechanism, which means the full pipeline can be demonstrated without
+a Slack workspace.
 """
 
+from __future__ import annotations
+
 from langchain_core.tools import tool
-from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.errors import SlackApiError
+from slack_sdk.web.async_client import AsyncWebClient
+
 from config import get_settings
+from utils import events, run_context
 from utils.logger import get_logger
 
 settings = get_settings()
 logger = get_logger(__name__)
 
-_slack = AsyncWebClient(token=settings.slack_bot_token)
+_client: AsyncWebClient | None = None
+
+DIVIDER = "─" * 40
 
 
-async def send_slack_message(text: str, channel: str = None) -> bool:
+def get_slack() -> AsyncWebClient:
+    """Lazily construct the Slack client so imports work without a token."""
+    global _client
+    if _client is None:
+        if not settings.slack_bot_token:
+            raise RuntimeError("SLACK_BOT_TOKEN is not set (and DEMO_MODE is off).")
+        _client = AsyncWebClient(token=settings.slack_bot_token)
+    return _client
+
+
+DUPLICATE_NOTICE = (
+    "That message has already been sent in this run. Do not send it again — "
+    "your work here is finished."
+)
+
+
+async def send_slack_message(
+    text: str,
+    channel: str | None = None,
+    title: str = "Slack message",
+) -> bool:
     """
-    Low-level helper — used directly (not as LangChain tool) by consumer/watchdog.
+    Low-level send. Used directly by the consumer and watchdog for operational
+    alerts (which are not agent tool calls), and by the tools below.
     """
+    await events.record_outbound(
+        channel="slack",
+        title=title,
+        body=text,
+        meta={"channel": channel or settings.slack_channel_id},
+    )
+
+    # No token configured (or we're in demo mode) — the message is composed and
+    # shown on the dashboard, just not delivered. Returning True is correct:
+    # from the agent's point of view the notification succeeded, and treating a
+    # deliberate configuration choice as a failure would trigger pointless
+    # retries.
+    if not settings.slack_enabled:
+        logger.info("slack_captured", title=title)
+        return True
+
     try:
-        await _slack.chat_postMessage(
+        await get_slack().chat_postMessage(
             channel=channel or settings.slack_channel_id,
             text=text,
         )
         return True
-    except SlackApiError as e:
+    except (SlackApiError, RuntimeError) as e:
         logger.error("slack_send_failed", error=str(e))
         return False
 
 
 @tool
-async def post_review_to_slack(pr_number: int, repo: str, review: str) -> str:
+async def post_review_to_slack(repo: str, pr_number: int, review: str) -> str:
+    """Post a short PR review summary to the team's Slack channel.
+
+    Call this after the review has been posted to GitHub. Keep the summary to
+    a few lines — the full review already lives on the PR.
+
+    Args:
+        repo: Repository in "owner/name" form.
+        pr_number: The pull request number.
+        review: A short summary of the review and its verdict.
     """
-    Post a PR review summary to the team's Slack channel.
-    Format it clearly with PR number, repo, and the review content.
-    Use this after completing a PR review to notify the team.
-    """
-    message = (
-        f"*Nexus PR Review* — `{repo}` PR #{pr_number}\n"
-        f"{'─' * 40}\n"
-        f"{review}"
-    )
-    success = await send_slack_message(message)
-    return "Review posted to Slack." if success else "Failed to post to Slack."
+    if run_context.already_done(f"slack:review:{repo}#{pr_number}"):
+        return DUPLICATE_NOTICE
+    run_context.mark_done(f"slack:review:{repo}#{pr_number}")
+
+    message = f"*Nexus PR Review* — `{repo}` PR #{pr_number}\n{DIVIDER}\n{review}"
+    ok = await send_slack_message(message, title=f"PR review summary — #{pr_number}")
+    return "Review summary posted to Slack." if ok else "Failed to post to Slack."
 
 
 @tool
 async def post_standup_to_slack(repo: str, standup: str) -> str:
+    """Post the generated daily standup to the team channel.
+
+    This is the final step of the standup workflow.
+
+    Args:
+        repo: Repository in "owner/name" form.
+        standup: The full standup text, already formatted.
     """
-    Post the auto-generated daily standup summary to the team channel.
-    Use this as the final step after generating the standup content.
-    """
+    if run_context.already_done(f"slack:standup:{repo}"):
+        return DUPLICATE_NOTICE
+    run_context.mark_done(f"slack:standup:{repo}")
+
     message = (
-        f"*Daily Standup Summary — `{repo}`*\n"
-        f"Generated by Nexus\n"
-        f"{'─' * 40}\n"
-        f"{standup}"
+        f"*Daily Standup — `{repo}`*\nGenerated by Nexus\n{DIVIDER}\n{standup}"
     )
-    success = await send_slack_message(message)
-    return "Standup posted to Slack." if success else "Failed to post standup."
+    ok = await send_slack_message(message, title=f"Daily standup — {repo}")
+    return "Standup posted to Slack." if ok else "Failed to post standup."
 
 
 @tool
 async def post_risk_alert_to_slack(repo: str, risk_score: int, details: str) -> str:
-    """
-    Post a sprint risk alert when risk_score >= 7.
-    This is urgent — use an emoji to make it stand out.
+    """Raise a sprint risk alert in Slack.
+
+    Only call this when the risk score is 7 or higher. Below that the team
+    does not need to be interrupted.
+
+    Args:
+        repo: Repository in "owner/name" form.
+        risk_score: The sprint risk score, 1-10.
+        details: Why the sprint is at risk and what should be done.
     """
     emoji = "🚨" if risk_score >= 9 else "⚠️"
     message = (
         f"{emoji} *Sprint Risk Alert — `{repo}`*\n"
-        f"Risk Score: *{risk_score}/10*\n"
-        f"{'─' * 40}\n"
-        f"{details}"
+        f"Risk Score: *{risk_score}/10*\n{DIVIDER}\n{details}"
     )
-    success = await send_slack_message(message)
-    return "Risk alert posted." if success else "Failed to post alert."
+    ok = await send_slack_message(message, title=f"Sprint risk alert — {risk_score}/10")
+    return "Risk alert posted." if ok else "Failed to post alert."
+
+
+@tool
+async def post_docs_to_slack(repo: str, pr_number: int, docs: str) -> str:
+    """Share a generated documentation and changelog update with the team.
+
+    Args:
+        repo: Repository in "owner/name" form.
+        pr_number: The merged pull request number.
+        docs: The changelog entry and documentation summary.
+    """
+    if run_context.already_done(f"slack:docs:{repo}#{pr_number}"):
+        return DUPLICATE_NOTICE
+    run_context.mark_done(f"slack:docs:{repo}#{pr_number}")
+
+    message = (
+        f"*Docs updated for `{repo}` PR #{pr_number}*\n{DIVIDER}\n{docs}"
+    )
+    ok = await send_slack_message(message, title=f"Docs update — PR #{pr_number}")
+    return "Docs posted to Slack." if ok else "Failed to post docs."
 
 
 SLACK_TOOLS = [
     post_review_to_slack,
     post_standup_to_slack,
     post_risk_alert_to_slack,
+    post_docs_to_slack,
 ]

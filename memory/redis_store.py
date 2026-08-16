@@ -1,14 +1,16 @@
 import json
+from typing import Any
+
 from redis import asyncio as aioredis
 from redis.asyncio import Redis
-from typing import Optional, Any
+
 from config import get_settings
 from utils.logger import get_logger
 
 settings = get_settings()
 logger = get_logger(__name__)
 
-_redis_client: Optional[Redis] = None
+_redis_client: Redis | None = None
 
 
 async def get_redis() -> Redis:
@@ -46,7 +48,7 @@ class AgentMemory:
         await client.setex(full_key, ttl, json.dumps(value))
         logger.debug("memory_saved", namespace=self.namespace, key=key)
 
-    async def recall(self, key: str) -> Optional[Any]:
+    async def recall(self, key: str) -> Any | None:
         """Retrieve a memory entry."""
         client = await get_redis()
         full_key = f"nexus:memory:{self.namespace}:{key}"

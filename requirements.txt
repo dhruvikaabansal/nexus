@@ -1,34 +1,27 @@
-# Core
+# ── Core API ──────────────────────────────────────────────────────────────
 fastapi==0.115.5
 uvicorn[standard]==0.32.1
 python-dotenv==1.0.1
 pydantic==2.10.3
 pydantic-settings==2.6.1
 
-# LangChain + LangGraph
+# ── LangChain + LangGraph ─────────────────────────────────────────────────
 langchain==0.3.13
-langchain-core==0.3.36
-langchain-groq==0.2.4
-langchain-community==0.3.13
+langchain-core==0.3.29
+langchain-groq==0.2.3
 langgraph==0.2.60
 langsmith==0.2.3
-langchain-mcp-adapters==0.1.0
 
-# Redis
+# ── Redis (queue + agent memory) ──────────────────────────────────────────
 redis==5.2.1
 
-
-# GitHub
+# ── GitHub ────────────────────────────────────────────────────────────────
 PyGithub==2.5.0
 httpx==0.28.1
 
-# Slack
+# ── Slack ─────────────────────────────────────────────────────────────────
 slack-sdk==3.33.4
 
-# MCP
-mcp==1.7.1
-
-# Utilities
+# ── Utilities ─────────────────────────────────────────────────────────────
 structlog==24.4.0
 tenacity==9.0.0
-python-jose==3.3.0

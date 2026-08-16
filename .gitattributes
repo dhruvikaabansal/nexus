@@ -1,0 +1,10 @@
+# Normalise line endings so the repo stays consistent regardless of who clones
+# it. Without this, checking out on Windows converts everything to CRLF and git
+# warns on every single file at `git add`.
+* text=auto eol=lf
+
+# Binary — never touch these.
+*.png binary
+*.jpg binary
+*.gif binary
+*.ico binary

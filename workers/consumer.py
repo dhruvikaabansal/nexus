@@ -1,146 +1,269 @@
 """
-Queue Consumer — the agent worker process.
+Queue consumer — the agent worker process.
 
-How it works:
-  1. Blocks on BRPOPLPUSH — atomically moves job from MAIN → PROCESSING queue
-     so if we crash mid-job, the watchdog can recover it.
-  2. Checks idempotency — skip if already processed.
-  3. Runs the LangGraph agent pipeline.
-  4. On success → remove from PROCESSING, mark as done.
-  5. On failure → increment retry counter, exponential backoff, requeue.
-  6. After MAX_RETRIES → send to Dead Letter Queue, alert Slack.
+Lifecycle of a job:
+
+  1. BRPOPLPUSH atomically moves the job MAIN → PROCESSING. If the worker dies
+     now, the job is still in PROCESSING and the watchdog will recover it.
+  2. Stamp `picked_up_at` on the in-flight copy. This is what makes the
+     watchdog correct — see the note below.
+  3. Idempotency check: already done? drop it.
+  4. Run the LangGraph pipeline.
+  5. Success → mark done, remove from PROCESSING.
+     Failure → schedule a delayed retry, or send to the DLQ.
+
+Why `picked_up_at` matters
+--------------------------
+The watchdog decides a job is stuck by comparing its timestamp against
+PROCESSING_TIMEOUT_SECONDS. The original code compared against `enqueued_at`,
+the moment the job entered the *main* queue. A job that waited five minutes
+behind a busy queue was therefore declared stuck the instant a worker picked
+it up — the watchdog would requeue it while it was actively being processed,
+producing duplicate reviews under exactly the load where you least want them.
+Stamping the pickup time makes the timeout measure what it claims to measure.
 """
+
+from __future__ import annotations
 
 import asyncio
 import json
+import signal
 import time
-
-import redis.asyncio as aioredis
+from typing import Any
 
 from config import get_settings
-from memory.redis_store import get_redis
-from utils.logger import get_logger
+from memory.redis_store import close_redis, get_redis
+from utils import events
+from utils.logger import get_logger, setup_logging
 
 settings = get_settings()
 logger = get_logger(__name__)
 
+_shutdown = asyncio.Event()
+
+
+# ─── Idempotency ──────────────────────────────────────────────────────────────
+
 
 async def is_already_processed(client, job_id: str) -> bool:
-    """Idempotency check — have we successfully handled this job before?"""
     return bool(await client.get(f"nexus:done:{job_id}"))
 
 
-async def mark_as_done(client, job_id: str):
-    """Mark job as successfully completed. TTL 24h prevents re-processing."""
-    await client.setex(f"nexus:done:{job_id}", 86400, "1")
+async def mark_as_done(client, job_id: str, ttl: int = 86_400) -> None:
+    await client.setex(f"nexus:done:{job_id}", ttl, "1")
 
 
-async def send_to_dlq(client, job: dict, reason: str):
-    """Dead Letter Queue — park jobs that keep failing for manual inspection."""
+# ─── Failure paths ────────────────────────────────────────────────────────────
+
+
+async def send_to_dlq(client, job: dict[str, Any], reason: str) -> None:
+    """Park a job that has exhausted its retries for manual inspection."""
     job["dlq_reason"] = reason
     job["dlq_at"] = time.time()
     await client.lpush(settings.QUEUE_DEAD_LETTER, json.dumps(job))
-    logger.error("job_sent_to_dlq", job_id=job["job_id"], reason=reason)
+    logger.error("job_sent_to_dlq", job_id=job.get("job_id"), reason=reason)
+    await events.publish(
+        events.JOB_DLQ, job_id=job.get("job_id"), reason=reason
+    )
 
-    # Alert team on Slack
     try:
         from tools.slack_tools import send_slack_message
+
         await send_slack_message(
             f"🚨 *Nexus DLQ Alert*\n"
-            f"Job `{job['job_id']}` failed after {settings.max_retries} retries.\n"
+            f"Job `{job.get('job_id')}` failed after {settings.max_retries} retries.\n"
             f"Reason: {reason}\n"
-            f"PR: #{job['payload'].get('pr_number', 'N/A')}\n"
-            f"Manual review required."
+            f"Repo: {job.get('payload', {}).get('repo', 'N/A')}\n"
+            f"PR: #{job.get('payload', {}).get('pr_number', 'N/A')}\n"
+            f"Manual review required.",
+            title="Dead letter queue alert",
         )
     except Exception as e:
-        logger.error("slack_alert_failed", error=str(e))
+        logger.error("dlq_slack_alert_failed", error=str(e))
 
 
-async def process_job(job: dict):
-    """Hand off job to the LangGraph agent pipeline."""
-    # Import here to avoid circular imports at module load
+async def schedule_retry(client, job: dict[str, Any], error: str) -> None:
+    """
+    Schedule a retry without blocking the worker.
+
+    The original implementation called `asyncio.sleep(60 * 2**retries)` inline,
+    which parked the *entire consumer* for up to four minutes over one bad job
+    while healthy jobs piled up behind it. Instead the job goes into a Redis
+    sorted set scored by its ready-at time; the watchdog promotes it back to
+    the main queue when it is due, and the consumer moves straight on.
+    """
+    retries = job.get("retries", 0) + 1
+    delay = settings.retry_base_delay_seconds * (2 ** (retries - 1))
+    ready_at = time.time() + delay
+
+    job["retries"] = retries
+    job["last_error"] = error[:500]
+    job["last_failed_at"] = time.time()
+    job["picked_up_at"] = None
+    job["retry_ready_at"] = ready_at
+
+    await client.zadd(settings.QUEUE_DELAYED, {json.dumps(job): ready_at})
+    logger.info(
+        "retry_scheduled", job_id=job.get("job_id"), attempt=retries, delay_s=delay
+    )
+    await events.publish(
+        events.JOB_RETRY,
+        job_id=job.get("job_id"),
+        attempt=retries,
+        delay_seconds=delay,
+        error=error[:200],
+    )
+
+
+# ─── Processing ───────────────────────────────────────────────────────────────
+
+
+async def process_job(job: dict[str, Any]) -> None:
+    """Hand the job to the LangGraph agent pipeline."""
     from graph.nexus_graph import run_nexus_pipeline
 
     await run_nexus_pipeline(
         event_type=job["event_type"],
         payload=job["payload"],
+        job_id=job.get("job_id"),
     )
 
 
-async def run_consumer():
+async def handle_one(client, raw: str) -> None:
     """
-    Main consumer loop.
-    Runs forever, picking up jobs one at a time from the queue.
+    Handle a single job already sitting at the head of the PROCESSING queue.
+
+    Split out from the loop so tests can drive one job at a time without
+    starting the infinite consumer.
+    """
+    try:
+        job = json.loads(raw)
+    except json.JSONDecodeError:
+        logger.error("job_unparseable", raw=raw[:200])
+        await client.lrem(settings.QUEUE_PROCESSING, 1, raw)
+        return
+
+    job_id = job.get("job_id", "unknown")
+
+    # Stamp pickup time on the in-flight copy so the watchdog measures the
+    # right interval. BRPOPLPUSH pushes to the head, so index 0 is this job.
+    job["picked_up_at"] = time.time()
+    stamped = json.dumps(job)
+    try:
+        await client.lset(settings.QUEUE_PROCESSING, 0, stamped)
+        raw = stamped
+    except Exception as e:
+        logger.debug("picked_up_stamp_failed", job_id=job_id, error=str(e))
+
+    logger.info("job_picked_up", job_id=job_id, event_type=job.get("event_type"))
+    await events.publish(
+        events.JOB_PICKED_UP,
+        job_id=job_id,
+        event_type=job.get("event_type"),
+        repo=job.get("payload", {}).get("repo"),
+        pr_number=job.get("payload", {}).get("pr_number"),
+        attempt=job.get("retries", 0) + 1,
+    )
+
+    if await is_already_processed(client, job_id):
+        logger.info("job_duplicate_skipped", job_id=job_id)
+        await events.publish(events.JOB_DUPLICATE, job_id=job_id)
+        await client.lrem(settings.QUEUE_PROCESSING, 1, raw)
+        return
+
+    if job.get("retries", 0) >= settings.max_retries:
+        await send_to_dlq(client, job, "max_retries_exceeded")
+        await client.lrem(settings.QUEUE_PROCESSING, 1, raw)
+        return
+
+    started = time.time()
+    try:
+        await process_job(job)
+    except Exception as e:
+        logger.error("job_failed", job_id=job_id, error=str(e))
+        await events.publish(
+            events.JOB_FAILED, job_id=job_id, error=str(e)[:300]
+        )
+        await client.lrem(settings.QUEUE_PROCESSING, 1, raw)
+
+        if job.get("retries", 0) + 1 > settings.max_retries:
+            await send_to_dlq(client, job, f"max_retries_exceeded: {e}")
+        else:
+            await schedule_retry(client, job, str(e))
+        return
+
+    await mark_as_done(client, job_id)
+    await client.lrem(settings.QUEUE_PROCESSING, 1, raw)
+    duration = time.time() - started
+    logger.info("job_completed", job_id=job_id, duration_s=round(duration, 2))
+    await events.publish(
+        events.JOB_COMPLETED, job_id=job_id, duration_seconds=round(duration, 2)
+    )
+
+
+# ─── Main loop ────────────────────────────────────────────────────────────────
+
+
+async def run_consumer(max_jobs: int | None = None) -> int:
+    """
+    Consumer loop. Returns the number of jobs handled.
+
+    `max_jobs` bounds the loop so tests (and the demo script) can run it to
+    completion instead of forever.
     """
     client = await get_redis()
-    logger.info("consumer_started", queue=settings.QUEUE_MAIN)
+    logger.info(
+        "consumer_started", queue=settings.QUEUE_MAIN, demo_mode=settings.demo_mode
+    )
 
-    while True:
+    handled = 0
+    while not _shutdown.is_set():
+        if max_jobs is not None and handled >= max_jobs:
+            break
         try:
-            # ── STEP 1: Atomic pop into processing queue ──────────────────
-            # BRPOPLPUSH blocks until a job is available (timeout=0 = forever).
-            # Atomically: removes from MAIN, pushes to PROCESSING.
-            # If we crash here, watchdog will requeue from PROCESSING.
+            # A finite timeout rather than 0: a blocking-forever pop cannot
+            # notice a shutdown signal, so the container has to be SIGKILLed
+            # on deploy. The value is configurable because on metered Redis
+            # it determines the monthly command bill — see config.py.
             raw = await client.brpoplpush(
                 settings.QUEUE_MAIN,
                 settings.QUEUE_PROCESSING,
-                timeout=0,
+                timeout=settings.queue_block_timeout_seconds,
             )
-
             if not raw:
                 continue
 
-            job = json.loads(raw)
-            job_id = job["job_id"]
-            logger.info("job_picked_up", job_id=job_id, event_type=job["event_type"])
-
-            # ── STEP 2: Idempotency check ─────────────────────────────────
-            if await is_already_processed(client, job_id):
-                logger.info("job_duplicate_skipped", job_id=job_id)
-                await client.lrem(settings.QUEUE_PROCESSING, 1, raw)
-                continue
-
-            # ── STEP 3: Retry limit check ─────────────────────────────────
-            retry_count = job.get("retries", 0)
-            if retry_count >= settings.max_retries:
-                await send_to_dlq(client, job, "max_retries_exceeded")
-                await client.lrem(settings.QUEUE_PROCESSING, 1, raw)
-                continue
-
-            # ── STEP 4: Run agent pipeline ────────────────────────────────
-            try:
-                await process_job(job)
-
-                # Success path
-                await mark_as_done(client, job_id)
-                await client.lrem(settings.QUEUE_PROCESSING, 1, raw)
-                logger.info("job_completed", job_id=job_id)
-
-            except Exception as e:
-                logger.error("job_failed", job_id=job_id, error=str(e), retry=retry_count)
-
-                # ── STEP 5: Exponential backoff + requeue ─────────────────
-                # Retry 0 → wait 60s, Retry 1 → wait 120s, Retry 2 → wait 240s
-                wait_seconds = 60 * (2 ** retry_count)
-                logger.info("retrying_after", seconds=wait_seconds, job_id=job_id)
-                await asyncio.sleep(wait_seconds)
-
-                # Update retry count and push back to main queue
-                job["retries"] = retry_count + 1
-                job["last_error"] = str(e)
-                job["last_failed_at"] = time.time()
-
-                await client.lrem(settings.QUEUE_PROCESSING, 1, raw)
-                await client.lpush(settings.QUEUE_MAIN, json.dumps(job))
+            await handle_one(client, raw)
+            handled += 1
 
         except asyncio.CancelledError:
-            logger.info("consumer_shutting_down")
+            logger.info("consumer_cancelled")
             break
         except Exception as e:
-            # Unexpected error in consumer loop itself — log and keep running
             logger.error("consumer_loop_error", error=str(e))
             await asyncio.sleep(5)
 
+    logger.info("consumer_stopped", jobs_handled=handled)
+    return handled
+
+
+def _install_signal_handlers(loop: asyncio.AbstractEventLoop) -> None:
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, _shutdown.set)
+        except NotImplementedError:  # pragma: no cover - Windows
+            pass
+
+
+async def main() -> None:
+    setup_logging()
+    loop = asyncio.get_running_loop()
+    _install_signal_handlers(loop)
+    try:
+        await run_consumer()
+    finally:
+        await close_redis()
+
 
 if __name__ == "__main__":
-    asyncio.run(run_consumer())
+    asyncio.run(main())

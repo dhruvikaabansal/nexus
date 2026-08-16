@@ -1,0 +1,39 @@
+# Files Docker should not copy into the image.
+#
+# Without this, the build context includes .git — which is both pointless
+# (the image doesn't need version history) and fragile: git keeps lock files
+# and platform-specific entries that the builder can fail to read, producing
+# "invalid file request .git/HEAD".
+
+.git
+.gitignore
+.github
+
+# Secrets. docker-compose passes these in via env_file at runtime instead,
+# so they never get baked into an image layer.
+.env
+.env.*
+!.env.example
+
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+.venv/
+venv/
+env/
+
+# Local databases and logs
+*.db
+*.log
+
+.vscode/
+.idea/
+.DS_Store
+
+# Docs and personal notes — not needed to run anything
+PORTFOLIO_NOTES.md

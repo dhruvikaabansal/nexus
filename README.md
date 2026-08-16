@@ -1,235 +1,391 @@
-# Nexus 🤖
+# Nexus
 
-> **Autonomous Engineering Intelligence Platform** — a multi-agent AI system that acts as a virtual senior engineer for your dev team.
+> A multi-agent system that reviews pull requests, scores sprint delivery risk, writes standups, and keeps documentation current — built as a LangGraph state machine on a crash-recoverable Redis queue.
 
-[![Python](https://img.shields.io/badge/Python-3.12-blue)](https://python.org)
+[![CI](https://github.com/dhruvikaabansal/nexus/actions/workflows/ci.yml/badge.svg)](https://github.com/dhruvikaabansal/nexus/actions/workflows/ci.yml)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://python.org)
 [![LangGraph](https://img.shields.io/badge/LangGraph-0.2-green)](https://github.com/langchain-ai/langgraph)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688)](https://fastapi.tiangolo.com)
-[![Redis](https://img.shields.io/badge/Redis-7-red)](https://redis.io)
 [![License](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
 
 ---
 
-## What is Nexus?
+## Try it in two minutes
 
-Nexus watches your GitHub repository 24/7 and autonomously:
+No GitHub App, no Slack workspace, no ngrok tunnel. Demo mode runs the real
+agents against a fixture repository and captures every outbound message to a
+live dashboard.
 
-- **Reviews every PR** with context-aware feedback (bugs, security, architecture)
-- **Analyzes sprint risk** after each PR event and alerts when delivery is at risk
-- **Writes daily standups** automatically from commit + PR history
-- **Generates docs** whenever a PR is merged
+```bash
+git clone https://github.com/dhruvikaabansal/nexus.git
+cd nexus
+cp .env.example .env          # add a free Groq key from console.groq.com
+docker compose up --build
+```
 
-No config files. No predefined rules. The agents *reason* about your code.
+Open **http://localhost:8000/dashboard** and press *Simulate PR opened*.
+
+You will watch four agents pick up the job, call GitHub tools, reason about a
+pull request that introduces a SQL injection, post a review, and escalate to a
+Slack alert once sprint risk crosses the threshold.
+
+Prefer the terminal?
+
+```bash
+python demo.py --scenario all
+```
+
+---
+
+## What it does
+
+Nexus watches a repository and reacts to what happens in it.
+
+| Trigger | Agent | Output |
+|---|---|---|
+| PR opened | **PR Reviewer** | Reads the diff, pulls surrounding files and project conventions, posts a structured review to GitHub |
+| After every review | **Risk Analyzer** | Scores sprint delivery risk 1–10 from the PR backlog and commit velocity |
+| Risk ≥ 7 | **Risk Alert** | Pages the team in Slack with specific blockers and recommended actions |
+| PR merged | **Doc Generator** | Writes a changelog entry and the documentation delta |
+| Daily, 09:00 | **Standup Writer** | Summarises what shipped, what's in flight, and what's blocked |
+
+The schedule is owned by the watchdog rather than an external cron: it checks
+the clock each cycle and enqueues one standup per repo per day, with the
+"already ran today" marker in Redis so a restart doesn't double-post. Off by
+default — set `STANDUP_ENABLED=true` and `STANDUP_REPOS`.
+
+The PR Reviewer keeps long-term memory per developer in Redis, so a repeated
+mistake is flagged as a pattern rather than reported fresh each time.
 
 ---
 
 ## Architecture
 
 ```
-GitHub Webhook
-      │
-      ▼
-┌─────────────────┐      ┌──────────────────────────────────────┐
-│   FastAPI        │      │           Redis                      │
-│  Webhook Server  │─────▶│  Main Queue ──▶ Processing Queue     │
-│  (Port 8000)     │      │  Dead Letter Queue  │  Agent Memory  │
-└─────────────────┘      └──────────────────────────────────────┘
-                                        │
-                                        ▼
-                          ┌─────────────────────────┐
-                          │   LangGraph Orchestrator  │
-                          └────────────┬────────────┘
-                                       │
-              ┌────────────────────────┼──────────────────────┐
-              ▼                        ▼                       ▼
-    ┌──────────────────┐   ┌────────────────────┐  ┌────────────────────┐
-    │  PR Review Agent │   │ Risk Analyzer Agent │  │  Standup Agent     │
-    │  (ReAct + Tools) │   │  (ReAct + Tools)   │  │  (ReAct + Tools)   │
-    └──────────────────┘   └────────────────────┘  └────────────────────┘
-              │                        │                       │
-              └────────────────────────┴───────────────────────┘
-                                       │
-                                  Slack Channel
+   GitHub webhook (HMAC-SHA256 verified)
+             │
+             ▼
+      ┌──────────────┐        ┌────────────────────────────────────┐
+      │   FastAPI    │───────▶│              Redis                  │
+      │  :8000       │        │  main → processing → done           │
+      │  + dashboard │◀───────│  delayed (retry)   dead letter      │
+      └──────────────┘        │  agent memory      event stream     │
+                              └───────────────┬────────────────────┘
+                                              │
+                        ┌─────────────────────┴──────────────────┐
+                        │  Worker              Watchdog           │
+                        │  runs the graph      recovers failures  │
+                        └─────────────────────┬──────────────────┘
+                                              ▼
+                                    LangGraph state machine
 ```
+
+### The graph
+
+```
+START
+  │
+  ▼
+orchestrator ──[unknown event]──────────────────────────┐
+  │                                                      │
+  ├──[pr_opened]──▶ pr_review ──[failed]─────────────────┤
+  │                     │                                │
+  │                 [ok] ▼                               │
+  │                 risk_analyzer                        │
+  │                     │                                │
+  │          ┌──────────┴──────────┐                     │
+  │     [score ≥ 7]           [score < 7]                │
+  │          │                     │                     │
+  │          ▼                     │                     │
+  │      risk_alert ───────────────┤                     │
+  │                                │                     │
+  ├──[pr_merged]──▶ doc_generator ─┤                     │
+  │                                │                     │
+  └──[standup]────▶ standup ───────┤                     │
+                                   ▼                     ▼
+                                 complete ─────────────▶ END
+```
+
+The branch after `risk_analyzer` is the point of the design: **one agent's
+output decides whether another node runs.** That decision lives on a graph
+edge, not inside a prompt — so the threshold at which Nexus interrupts a human
+is deterministic, greppable, and unit-tested rather than something the model
+may or may not choose to do.
 
 ---
 
-## Tech Stack
+## Tech stack
 
-| Layer | Technology | Why |
+| Layer | Choice | Why |
 |---|---|---|
-| **Agent Framework** | LangChain + LangGraph | Multi-agent state machine with conditional routing |
-| **LLM** | Claude 3.5 Sonnet (Anthropic) | Best-in-class reasoning for code review |
-| **Tool Protocol** | MCP (Model Context Protocol) | Standardized tool access for GitHub, Slack |
-| **Queue** | Redis (RPOPLPUSH pattern) | At-least-once delivery with crash recovery |
-| **API** | FastAPI | Async webhook receiver with HMAC verification |
-| **Observability** | LangSmith | Full agent trace — every thought, every tool call |
-| **Containers** | Docker Compose | One command to run everything |
+| Orchestration | LangGraph | Conditional routing between agents as a real state machine |
+| Agents | LangChain tool-calling agents | Native multi-argument tool calls (see the note below) |
+| LLM | Groq — `llama-3.3-70b-versatile` | Fast enough that a full review finishes inside a webhook's patience, and free to run |
+| Structured output | Pydantic + `with_structured_output` | Risk scores are validated integers, not parsed prose |
+| Queue | Redis `BRPOPLPUSH` | At-least-once delivery with crash recovery |
+| API | FastAPI | Async webhook receiver with HMAC verification |
+| Observability | Custom event bus + LangSmith | Live dashboard for humans, full traces for debugging |
+| Tests | pytest + fakeredis | 154 tests, no service containers required |
 
 ---
 
-## Agent Details
+## Reliability
 
-### PR Review Agent
-- **Trigger**: GitHub `pull_request` → `opened` webhook
-- **Tools**: `get_pr_diff`, `get_pr_metadata`, `get_repo_file`, `post_pr_review_comment`
-- **Memory**: Redis — recalls past reviews for the same developer for pattern detection
-- **Output**: Structured review on GitHub + Slack summary
-
-### Risk Analyzer Agent
-- **Trigger**: After every PR review
-- **Tools**: `get_open_prs`, `get_recent_commits`, `post_risk_alert_to_slack`
-- **Output**: Risk score (1-10) + Slack alert if score ≥ 7
-
-### Standup Writer Agent
-- **Trigger**: Scheduled (daily at 9am via cron or `/trigger/standup`)
-- **Tools**: `get_recent_commits`, `get_open_prs`
-- **Output**: Yesterday / Today / Blockers summary posted to Slack
-
-### Doc Generator Agent
-- **Trigger**: GitHub `pull_request` → `closed` + `merged` webhook
-- **Tools**: `get_pr_diff`, `get_pr_metadata`, `get_repo_file`
-- **Output**: CHANGELOG entry + documentation update
-
----
-
-## Reliability Architecture
+The queue is the part of this system most likely to be asked about in an
+interview, so it is worth being precise about what it guarantees.
 
 ```
-Normal flow:       MAIN QUEUE → [agent picks up] → success → DONE
-Crash mid-job:     MAIN QUEUE → PROCESSING QUEUE → [crash] → Watchdog detects →
-                   PROCESSING QUEUE → MAIN QUEUE → retry
-Max retries hit:   MAIN QUEUE → DEAD LETTER QUEUE → Slack alert → manual review
-Duplicate event:   Idempotency check → skip (keyed by job_id in Redis)
+Normal:          main → processing → agents run → done
+Worker crashes:  main → processing → [worker dies] → watchdog requeues after timeout
+Job fails:       main → processing → delayed (60s → 120s → 240s) → main
+Keeps failing:   → dead letter queue → Slack alert → manual review
+Redelivery:      idempotency key hit → skipped, no duplicate review
 ```
 
-**Guarantees:**
-- At-least-once delivery (RPOPLPUSH + watchdog recovery)
-- Idempotent processing (no duplicate reviews on retry)
-- Exponential backoff (60s → 120s → 240s)
-- Dead Letter Queue after 3 failures
+**Guarantees**
+
+- **At-least-once delivery.** `BRPOPLPUSH` moves a job to the processing queue
+  atomically, so a job is never in flight without also being recorded.
+- **Crash recovery.** The watchdog measures how long a job has been *held by a
+  worker* and requeues anything past the timeout.
+- **Idempotency.** Job IDs derive from GitHub's delivery ID, so a redelivered
+  webhook is recognised as the same work and skipped.
+- **Non-blocking backoff.** Failed jobs go into a Redis sorted set scored by
+  ready-at time. The worker moves straight on to the next job.
+- **Dead letter queue.** After three attempts a job is parked and the team is
+  told, rather than retried forever in silence.
 
 ---
 
-## Quick Start
+## Notable engineering decisions
 
-### Prerequisites
-- Docker & Docker Compose
-- GitHub account + repo
-- Anthropic API key
-- Slack workspace with a bot token
+**Tool-calling agents, not ReAct.**
+ReAct serialises a tool invocation as a single free-text `Action Input`
+string. Every GitHub tool here needs at least two arguments —
+`repo_full_name` *and* `pr_number` — which ReAct cannot express. Native tool
+calling passes a real JSON object, so multi-argument tools work and the model
+is no longer coaxed into emitting a fragile text format.
 
-### 1. Clone and configure
+**Risk scores come from structured output, not keyword counting.**
+An earlier version derived the score by counting occurrences of "critical" and
+"security" in the review text. That scored the sentence *"no critical security
+issues found"* as 8/10 and paged the team about a clean PR. Binding a Pydantic
+schema to the model makes the score a validated judgement.
+
+**GitHub calls are offloaded to a thread.**
+PyGithub is synchronous and socket-blocking. Called directly from an async
+agent it stalls the event loop — the API stops answering health checks while a
+review runs. Every call goes through `asyncio.to_thread`.
+
+**The watchdog measures pickup time, not enqueue time.**
+Comparing against enqueue time meant a job that had merely *waited* behind a
+busy queue was declared stuck the instant a worker claimed it, and requeued
+while it was actively being processed. Duplicate reviews, under exactly the
+load where duplication hurts most.
+
+**Retries do not sleep in the worker.**
+An inline `asyncio.sleep(60 * 2**n)` parks the whole consumer for up to four
+minutes over one bad job while healthy jobs queue behind it. The delayed set
+plus watchdog promotion decouples backoff from throughput.
+
+**Trace callbacks go through the invocation config.**
+LangChain treats callbacks passed to a chain's constructor as *local* — they
+fire for the chain but are never inherited by child runs. Passing them in the
+config is what makes tool calls visible to the dashboard.
+
+---
+
+## Running it for real
+
+### 1. Configure
+
 ```bash
-git clone https://github.com/yourusername/nexus.git
-cd nexus
 cp .env.example .env
-# Fill in your API keys in .env
 ```
 
-### 2. Start everything
+| Variable | Required | Notes |
+|---|---|---|
+| `GROQ_API_KEY` | always | Free at [console.groq.com](https://console.groq.com) |
+| `DEMO_MODE` | — | `true` for fixtures, `false` for live |
+| `GITHUB_TOKEN` | live only | PAT with `repo` scope |
+| `GITHUB_WEBHOOK_SECRET` | for webhooks | `openssl rand -hex 32` |
+| `SLACK_BOT_TOKEN` | optional | Bot token with `chat:write`. Without it, messages appear on the dashboard but are not delivered |
+| `SLACK_CHANNEL_ID` | with Slack | Target channel |
+| `LANGCHAIN_API_KEY` | optional | Enables LangSmith traces |
+
+### 2. Start
+
 ```bash
-docker-compose up --build
+docker compose up --build
 ```
 
-This starts:
-- `nexus-api` — FastAPI server on port 8000
-- `nexus-worker` — Queue consumer (agent runner)
-- `nexus-watchdog` — Failure recovery process
-- `redis` — Queue + memory store
+Brings up `redis`, `nexus-api` (:8000), `nexus-worker`, and `nexus-watchdog`.
 
-### 3. Expose webhook with ngrok (development)
+### 3. Point GitHub at it
+
 ```bash
 ngrok http 8000
-# Copy the HTTPS URL
 ```
 
-### 4. Configure GitHub webhook
-1. Go to your repo → Settings → Webhooks → Add webhook
-2. **Payload URL**: `https://your-ngrok-url/webhook/github`
-3. **Content type**: `application/json`
-4. **Secret**: same as `GITHUB_WEBHOOK_SECRET` in `.env`
-5. **Events**: Pull requests
+Repo → Settings → Webhooks → Add webhook:
 
-### 5. Open a PR and watch Nexus work
+- **Payload URL** `https://<your-ngrok-url>/webhook/github`
+- **Content type** `application/json`
+- **Secret** same as `GITHUB_WEBHOOK_SECRET`
+- **Events** Pull requests
+
+### 4. Watch
+
 ```bash
-# Watch the agent logs live
-docker-compose logs -f nexus-worker
+docker compose logs -f nexus-worker
 ```
 
-### 6. View LangSmith traces
-Go to [smith.langchain.com](https://smith.langchain.com) → Project: `nexus`
-
-You'll see every agent's reasoning chain, tool calls, and outputs.
+Or open the dashboard at `/dashboard`. With LangSmith configured, full agent
+traces appear at [smith.langchain.com](https://smith.langchain.com) under the
+project `nexus`.
 
 ---
 
-## API Endpoints
+## API
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/` | Service info |
-| `GET` | `/health` | Health check (Redis + API) |
+| `GET` | `/dashboard` | Live agent console |
+| `GET` | `/health` | Redis status and queue depths |
 | `POST` | `/webhook/github` | GitHub webhook receiver |
-| `POST` | `/trigger/standup?repo=org/repo` | Manually trigger standup |
+| `POST` | `/trigger/review?repo=&pr_number=` | Review a specific PR on demand |
+| `POST` | `/trigger/standup?repo=` | Run the standup now |
+| `GET` | `/api/state` | Events, queues, and outbox as JSON |
+| `GET` | `/api/stream` | Server-sent event stream |
+| `GET` | `/api/graph` | Mermaid source for the compiled graph |
+| `POST` | `/api/demo/trigger` | Fire a pipeline run from the dashboard |
+| `POST` | `/api/demo/reset` | Clear the event log and outbox |
+| `GET` | `/info` | Name, model, and mode |
 | `GET` | `/docs` | Swagger UI |
 
 ---
 
-## Project Structure
+## Conventions
 
-```
-nexus/
-├── main.py                  # FastAPI app + lifecycle
-├── config.py                # Pydantic settings
-├── docker-compose.yml
-├── Dockerfile
-├── requirements.txt
-│
-├── api/
-│   └── webhooks.py          # GitHub webhook handler
-│
-├── graph/
-│   ├── state.py             # Shared LangGraph state (TypedDict)
-│   └── nexus_graph.py       # Multi-agent graph definition
-│
-├── agents/
-│   ├── pr_reviewer.py       # PR Review Agent (ReAct)
-│   ├── risk_analyzer.py     # Risk Analyzer Agent (ReAct)
-│   ├── standup_writer.py    # Standup Writer Agent (ReAct)
-│   └── doc_generator.py     # Doc Generator Agent (ReAct)
-│
-├── tools/
-│   ├── github_tools.py      # GitHub LangChain tools
-│   └── slack_tools.py       # Slack LangChain tools
-│
-├── queue/
-│   ├── producer.py          # Enqueue events to Redis
-│   ├── consumer.py          # Worker: picks up + processes jobs
-│   └── watchdog.py          # Recovery: requeues stuck jobs
-│
-└── memory/
-    └── redis_store.py       # Agent long-term memory layer
-```
+Nexus reads this section when reviewing pull requests against this repository,
+so it is enforced rather than aspirational.
+
+- **All SQL must use parameterised queries.** No string concatenation or
+  f-strings in a query, ever.
+- **Secrets come from the environment**, never the source tree.
+- **Every endpoint that mutates data requires an auth dependency.**
+- **Every tool exposed to an agent needs a docstring** describing its purpose
+  and each argument — the docstring is the only description the model gets.
+- **Bug fixes ship with a regression test** named after the bug.
 
 ---
 
-## Key Design Decisions
+## Does it actually find bugs?
 
-**Why LangGraph over plain LangChain agents?**
-LangGraph lets us define a proper state machine with conditional routing. The risk score from the PR Review Agent directly determines whether the Risk Analyzer fires a Slack alert — this kind of branching is clean in LangGraph but messy in a monolithic agent.
+Running is not the same as working. `evals/` holds ten pull requests — eight
+with deliberately planted defects across security, correctness, and
+performance, and two clean ones — and scores what the reviewer catches.
 
-**Why RPOPLPUSH instead of simple LPOP?**
-Simple pop deletes the message immediately. If the agent crashes mid-processing, the job is lost forever. RPOPLPUSH moves the job to a "processing" list atomically — the watchdog can detect stuck jobs and requeue them.
+```bash
+docker compose run --rm tools python -m evals.run_eval
+```
 
-**Why MCP for tools?**
-MCP (Model Context Protocol) is the emerging standard for connecting AI agents to external tools. Using it future-proofs the codebase — swap the underlying tool implementation without changing agent code.
+```
+  Recall   5/8 defects found (62%)
+  Noise    0/2 clean PRs wrongly flagged as critical
 
-**Why separate consumer and watchdog processes?**
-Single responsibility. The consumer focuses on processing jobs fast. The watchdog focuses on detecting and recovering failures. Running them separately means a watchdog bug can't kill the consumer.
+  By evidence
+    visible in diff        5/7
+    needs project context  0/1
+```
+
+Three things make the numbers mean something:
+
+- **Clean pull requests are scored too.** Recall on its own is gamed by
+  flagging every line; an agent nobody trusts because it cries wolf is worse
+  than no agent. The noise figure is what catches that.
+- **Scoring is deterministic**, not a second model grading the first. It is
+  also conservative — a review that finds a defect in unexpected words counts
+  as a miss, so the numbers are a floor.
+- **Defects are split by whether the diff alone is enough.** Spotting
+  concatenated SQL just needs the diff. Spotting a *missing* auth dependency
+  needs the project's conventions and the ability to notice an absence. That
+  second column is the honest measure of whether this is reviewing code or
+  pattern-matching on it.
+
+---
+
+## Understanding the code
+
+- [`CODE_GUIDE.md`](CODE_GUIDE.md) — the six files that matter, in reading
+  order, and why each decision was made.
+- [`RUNBOOK.md`](RUNBOOK.md) — getting it running, including against your own
+  repository.
+
+---
+
+## Development
+
+Everything runs in a container, so nothing needs installing on your machine —
+and the Python version you happen to have doesn't matter.
+
+```bash
+docker compose run --rm tools pytest              # 154 tests
+docker compose run --rm tools python doctor.py    # check every credential
+docker compose run --rm tools ruff check .        # lint
+docker compose run --rm tools pytest --cov=.      # with coverage
+```
+
+The suite runs entirely on `fakeredis` and a scripted chat model, so it needs
+no network, no Redis, and no API key. Integration tests drive the real
+`AgentExecutor` and the real tools, substituting only the model — the wiring
+between agent, prompt, and tool signature is exactly where the interesting
+bugs live.
+
+---
+
+## Project structure
+
+```
+nexus/
+├── main.py                   FastAPI app and lifecycle
+├── config.py                 Pydantic settings
+├── demo.py                   One-command demo runner
+│
+├── api/
+│   ├── webhooks.py           GitHub receiver + HMAC verification
+│   ├── dashboard.py          Dashboard API and SSE stream
+│   └── static/dashboard.html Live agent console
+│
+├── graph/
+│   ├── state.py              Shared pipeline state
+│   └── nexus_graph.py        Nodes, routing, compiled graph
+│
+├── agents/
+│   ├── llm.py                Model factory + agent scaffolding
+│   ├── schemas.py            Structured outputs
+│   ├── pr_reviewer.py
+│   ├── risk_analyzer.py
+│   ├── standup_writer.py
+│   └── doc_generator.py
+│
+├── tools/
+│   ├── github_tools.py       Async, thread-offloaded GitHub tools
+│   ├── slack_tools.py
+│   └── fixtures.py           Demo repository snapshot
+│
+├── workers/
+│   ├── producer.py           Enqueue + job identity
+│   ├── consumer.py           Worker loop
+│   └── watchdog.py           Recovery + delayed retry promotion
+│
+├── memory/redis_store.py     Agent long-term memory
+├── utils/events.py           Event bus feeding the dashboard
+└── tests/                    154 tests
+```
 
 ---
 
 ## License
 
-MIT
+MIT — see [LICENSE](LICENSE).

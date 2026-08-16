@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nexus — Live Agent Console</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #12161f;
+    --panel-2: #171c27;
+    --border: #232a38;
+    --text: #e4e8f0;
+    --muted: #8b95a8;
+    --accent: #5b9cf8;
+    --green: #3fb97f;
+    --amber: #e8a33d;
+    --red: #e5544b;
+    --purple: #a577f0;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  header {
+    display: flex; align-items: center; gap: 16px;
+    padding: 14px 22px; border-bottom: 1px solid var(--border);
+    background: var(--panel); position: sticky; top: 0; z-index: 10;
+  }
+  .logo { font-size: 17px; font-weight: 700; letter-spacing: -0.3px; }
+  .logo span { color: var(--accent); }
+  .tag {
+    font-size: 11px; padding: 3px 9px; border-radius: 20px;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+  }
+  .tag.live { color: var(--green); border-color: #1d4a36; }
+  .tag.demo { color: var(--amber); border-color: #4a3a1a; }
+  .spacer { flex: 1; }
+  button {
+    font: inherit; font-size: 13px; cursor: pointer; color: var(--text);
+    background: var(--panel-2); border: 1px solid var(--border);
+    padding: 7px 14px; border-radius: 7px; transition: .15s;
+  }
+  button:hover { background: #1e2431; border-color: #2f3849; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #06111f; font-weight: 600; }
+  button.primary:hover { background: #74adfa; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+
+  .stats { display: grid; grid-template-columns: repeat(5, 1fr); gap: 1px; background: var(--border); }
+  .stat { background: var(--panel); padding: 14px 20px; }
+  .stat .n { font-size: 26px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .stat .l { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .7px; }
+  .stat.warn .n { color: var(--amber); }
+  .stat.bad  .n { color: var(--red); }
+
+  main { display: grid; grid-template-columns: 1.15fr 1fr; gap: 1px; background: var(--border); min-height: calc(100vh - 132px); }
+  section { background: var(--bg); display: flex; flex-direction: column; min-width: 0; }
+  h2 {
+    margin: 0; padding: 12px 20px; font-size: 11px; font-weight: 600;
+    text-transform: uppercase; letter-spacing: 1px; color: var(--muted);
+    border-bottom: 1px solid var(--border); background: var(--panel);
+  }
+  .scroll { overflow-y: auto; max-height: calc(100vh - 175px); padding: 6px 0; }
+
+  /* ── Event stream ── */
+  .ev { display: flex; gap: 10px; padding: 7px 20px; border-bottom: 1px solid #171b24; font-size: 13px; }
+  .ev:hover { background: var(--panel); }
+  .ev .t { font-family: var(--mono); font-size: 11px; color: #566173; flex-shrink: 0; width: 62px; }
+  .ev .dot { width: 7px; height: 7px; border-radius: 50%; margin-top: 7px; flex-shrink: 0; background: var(--muted); }
+  .ev .body { min-width: 0; flex: 1; }
+  .ev .k { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  .ev .m { word-break: break-word; }
+  .ev .m code { font-family: var(--mono); font-size: 12px; background: var(--panel-2); padding: 1px 5px; border-radius: 4px; }
+  .ev.node   .dot { background: var(--accent); }
+  .ev.tool   .dot { background: var(--purple); }
+  .ev.ok     .dot { background: var(--green); }
+  .ev.warn   .dot { background: var(--amber); }
+  .ev.err    .dot { background: var(--red); }
+  .ev .pre { font-family: var(--mono); font-size: 11.5px; color: var(--muted); white-space: pre-wrap; margin-top: 3px; max-height: 76px; overflow: hidden; }
+
+  /* ── Agent pills ── */
+  .agents { display: flex; gap: 8px; padding: 12px 20px; flex-wrap: wrap; border-bottom: 1px solid var(--border); background: var(--panel); }
+  .pill {
+    display: flex; align-items: center; gap: 7px; font-size: 12px;
+    padding: 6px 12px; border-radius: 20px;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+    transition: .2s;
+  }
+  .pill .led { width: 7px; height: 7px; border-radius: 50%; background: #333c4d; }
+  .pill.active { color: var(--text); border-color: var(--accent); background: #14243c; }
+  .pill.active .led { background: var(--accent); animation: pulse 1.1s infinite; }
+  .pill.done { color: var(--green); border-color: #1d4a36; }
+  .pill.done .led { background: var(--green); }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .25; } }
+
+  /* ── Outbox ── */
+  .msg { margin: 10px 16px; border: 1px solid var(--border); border-radius: 9px; overflow: hidden; background: var(--panel); }
+  .msg .head {
+    display: flex; align-items: center; gap: 9px; padding: 9px 13px;
+    background: var(--panel-2); border-bottom: 1px solid var(--border); font-size: 12px;
+  }
+  .msg .badge { font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 4px; text-transform: uppercase; letter-spacing: .5px; }
+  .msg .badge.slack  { background: #2d1b3d; color: #c99cf5; }
+  .msg .badge.github { background: #1a2b1f; color: #6ed49b; }
+  .msg .title { color: var(--muted); }
+  .msg .b { padding: 12px 15px; white-space: pre-wrap; word-break: break-word; font-size: 13px; max-height: 340px; overflow-y: auto; }
+  .msg .b strong { color: #fff; }
+
+  .empty { padding: 40px 20px; text-align: center; color: #4d566a; font-size: 13px; }
+  .risk { display: inline-block; font-weight: 700; padding: 1px 8px; border-radius: 5px; font-variant-numeric: tabular-nums; }
+  .risk.lo { background: #14301f; color: var(--green); }
+  .risk.mid { background: #33280f; color: var(--amber); }
+  .risk.hi { background: #3a1613; color: var(--red); }
+  ::-webkit-scrollbar { width: 9px; height: 9px; }
+  ::-webkit-scrollbar-thumb { background: #262d3c; border-radius: 5px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="logo">Nexus<span>.</span></div>
+  <span class="tag" id="modeTag">connecting…</span>
+  <span class="tag" id="modelTag"></span>
+  <span class="tag" id="slackTag"></span>
+  <div class="spacer"></div>
+  <button id="btnReview" class="primary">Simulate PR opened</button>
+  <button id="btnMerge">PR merged</button>
+  <button id="btnStandup">Standup</button>
+  <button id="btnReset">Reset</button>
+</header>
+
+<div class="stats">
+  <div class="stat"><div class="n" id="sQueued">0</div><div class="l">Queued</div></div>
+  <div class="stat"><div class="n" id="sFlight">0</div><div class="l">In flight</div></div>
+  <div class="stat warn"><div class="n" id="sDelayed">0</div><div class="l">Retry backoff</div></div>
+  <div class="stat bad"><div class="n" id="sDlq">0</div><div class="l">Dead letter</div></div>
+  <div class="stat"><div class="n" id="sTools">0</div><div class="l">Tool calls</div></div>
+</div>
+
+<main>
+  <section>
+    <h2>Agent activity</h2>
+    <div class="agents">
+      <div class="pill" data-agent="orchestrator"><span class="led"></span>Orchestrator</div>
+      <div class="pill" data-agent="pr_review"><span class="led"></span>PR Reviewer</div>
+      <div class="pill" data-agent="risk_analyzer"><span class="led"></span>Risk Analyzer</div>
+      <div class="pill" data-agent="risk_alert"><span class="led"></span>Risk Alert</div>
+      <div class="pill" data-agent="doc_generator"><span class="led"></span>Doc Generator</div>
+      <div class="pill" data-agent="standup"><span class="led"></span>Standup</div>
+    </div>
+    <div class="scroll" id="stream"><div class="empty">Waiting for events. Hit “Simulate PR opened”.</div></div>
+  </section>
+
+  <section>
+    <h2>What Nexus sent</h2>
+    <div class="scroll" id="outbox"><div class="empty">Reviews and Slack messages will appear here.</div></div>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let toolCalls = 0;
+let firstEvent = true;
+
+const NODE_LABEL = {
+  orchestrator: "Orchestrator", pr_review: "PR Reviewer", risk_analyzer: "Risk Analyzer",
+  risk_alert: "Risk Alert", doc_generator: "Doc Generator", standup: "Standup Writer",
+  complete: "Pipeline complete"
+};
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"]/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c]));
+}
+function clock(ts) {
+  return new Date(ts * 1000).toLocaleTimeString([], { hour12: false });
+}
+function setPill(node, state) {
+  const el = document.querySelector(`.pill[data-agent="${node}"]`);
+  if (!el) return;
+  el.classList.remove("active", "done");
+  if (state) el.classList.add(state);
+}
+function riskChip(n) {
+  const c = n >= 7 ? "hi" : n >= 4 ? "mid" : "lo";
+  return `<span class="risk ${c}">${n}/10</span>`;
+}
+
+function describe(e) {
+  const k = e.kind;
+  if (k === "job.enqueued")   return ["", `Job queued — <code>${esc(e.event_type)}</code>${e.pr_number ? " PR #" + e.pr_number : ""}`];
+  if (k === "job.picked_up")  return ["", `Worker picked up job (attempt ${e.attempt || 1})`];
+  if (k === "job.completed")  return ["ok", `Pipeline finished in ${e.duration_seconds}s`];
+  if (k === "job.failed")     return ["err", `Job failed — ${esc(e.error)}`];
+  if (k === "job.retry")      return ["warn", `Retry ${e.attempt} scheduled in ${e.delay_seconds}s (exponential backoff)`];
+  if (k === "job.dlq")        return ["err", `Sent to dead letter queue — ${esc(e.reason)}`];
+  if (k === "job.duplicate")  return ["", `Duplicate delivery skipped (idempotency key hit)`];
+  if (k === "watchdog.requeue") return ["warn", `Watchdog recovered a stuck job after ${e.stuck_seconds}s`];
+  if (k === "node.start")     return ["node", `<strong>${NODE_LABEL[e.node] || e.node}</strong> started`];
+  if (k === "node.end")       return e.ok ? ["ok", `${NODE_LABEL[e.node] || e.node} finished`]
+                                          : ["err", `${NODE_LABEL[e.node] || e.node} failed — ${esc(e.error)}`];
+  if (k === "tool.call")      return ["tool", `<code>${esc(e.tool)}</code> called by ${esc(e.agent)}`];
+  if (k === "tool.result")    return [e.error ? "err" : "tool", `↳ returned`];
+  if (k === "agent.output")   return ["ok", `<strong>${esc(e.agent)}</strong> produced its output after ${e.tool_calls} tool call(s)`];
+  if (k === "outbox.message") return ["ok", `Sent to ${esc(e.channel)}: ${esc(e.title)}`];
+  return ["", esc(k)];
+}
+
+function render(e) {
+  if (firstEvent) { $("stream").innerHTML = ""; firstEvent = false; }
+
+  if (e.kind === "node.start") setPill(e.node, "active");
+  if (e.kind === "node.end")   setPill(e.node, e.ok ? "done" : null);
+  if (e.kind === "tool.call")  { toolCalls++; $("sTools").textContent = toolCalls; }
+
+  const [cls, message] = describe(e);
+  const div = document.createElement("div");
+  div.className = "ev " + cls;
+
+  let extra = "";
+  if (e.kind === "tool.call" && e.args)      extra = `<div class="pre">${esc(e.args).slice(0, 220)}</div>`;
+  if (e.kind === "tool.result" && e.preview) extra = `<div class="pre">${esc(e.preview).slice(0, 220)}</div>`;
+
+  div.innerHTML =
+    `<div class="t">${clock(e.ts)}</div><div class="dot"></div>` +
+    `<div class="body"><div class="m">${message}</div>${extra}</div>`;
+
+  $("stream").appendChild(div);
+  $("stream").scrollTop = $("stream").scrollHeight;
+}
+
+function renderOutbox(items) {
+  const box = $("outbox");
+  if (!items.length) {
+    box.innerHTML = '<div class="empty">Reviews and Slack messages will appear here.</div>';
+    return;
+  }
+  box.innerHTML = items.map(m => {
+    let body = esc(m.body);
+    body = body.replace(/\*(.+?)\*/g, "<strong>$1</strong>")
+               .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
+    body = body.replace(/(\d{1,2})\/10/g, (full, n) => riskChip(Number(n)));
+    return `<div class="msg">
+      <div class="head">
+        <span class="badge ${esc(m.channel)}">${esc(m.channel)}</span>
+        <span class="title">${esc(m.title)}</span>
+      </div>
+      <div class="b">${body}</div>
+    </div>`;
+  }).join("");
+}
+
+async function refreshState() {
+  try {
+    const r = await fetch("/api/state?limit=1");
+    const s = await r.json();
+    $("sQueued").textContent  = s.queues.main;
+    $("sFlight").textContent  = s.queues.processing;
+    $("sDelayed").textContent = s.queues.delayed;
+    $("sDlq").textContent     = s.queues.dead_letter;
+    $("modeTag").textContent  = s.demo_mode ? "demo · fixtures" : "live GitHub";
+    $("modeTag").className    = "tag " + (s.demo_mode ? "demo" : "live");
+    $("modeTag").title        = s.mode || "";
+    $("modelTag").textContent = s.model;
+    $("slackTag").textContent = s.slack_enabled ? "slack: delivering" : "slack: captured";
+    $("slackTag").className   = "tag " + (s.slack_enabled ? "live" : "");
+    renderOutbox(s.outbox);
+  } catch (err) {
+    $("modeTag").textContent = "disconnected";
+    $("modeTag").className = "tag";
+  }
+}
+
+function connect() {
+  const src = new EventSource("/api/stream");
+  src.onmessage = ev => { try { render(JSON.parse(ev.data)); } catch {} };
+  src.onerror = () => { src.close(); setTimeout(connect, 2500); };
+}
+
+async function trigger(event_type, pr_number) {
+  const qs = new URLSearchParams({ event_type, pr_number: pr_number ?? 482 });
+  await fetch("/api/demo/trigger?" + qs, { method: "POST" });
+  refreshState();
+}
+
+$("btnReview").onclick  = () => trigger("pr_opened", 482);
+$("btnMerge").onclick   = () => trigger("pr_merged", 482);
+$("btnStandup").onclick = () => trigger("schedule_standup");
+$("btnReset").onclick   = async () => {
+  await fetch("/api/demo/reset", { method: "POST" });
+  $("stream").innerHTML = '<div class="empty">Cleared. Hit “Simulate PR opened”.</div>';
+  firstEvent = true; toolCalls = 0; $("sTools").textContent = "0";
+  document.querySelectorAll(".pill").forEach(p => p.classList.remove("active", "done"));
+  refreshState();
+};
+
+connect();
+refreshState();
+setInterval(refreshState, 1500);
+</script>
+</body>
+</html>

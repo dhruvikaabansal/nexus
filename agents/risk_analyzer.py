@@ -1,118 +1,138 @@
 """
-Risk Analyzer Agent — evaluates sprint health after each PR event.
+Risk Analyzer Agent — assesses sprint delivery health after each PR event.
 
-Looks at:
-  - How many PRs are open and how old they are
-  - Review bottlenecks (PRs waiting too long for review)
-  - Commit velocity vs. historical average
-  - Whether high-risk PRs are near a release branch
+It reads the open-PR backlog and commit velocity, weighs them against the risk
+of the PR that just landed, and produces a structured SprintRiskAssessment.
 
-Outputs a risk_score (1-10) and sends a Slack alert if score >= 7.
+The Slack alert is *not* left to the agent's discretion. The agent produces a
+score; the LangGraph edge decides whether that score warrants interrupting the
+team. Keeping the decision in the graph means the alert threshold is testable
+and cannot drift with model temperature.
 """
 
-from langchain_groq import ChatGroq
-from langchain.agents import AgentExecutor, create_react_agent
-from langchain_core.prompts import PromptTemplate
+from __future__ import annotations
 
-from tools.github_tools import get_open_prs, get_recent_commits
-from tools.slack_tools import post_risk_alert_to_slack
-from memory.redis_store import AgentMemory
+from agents.llm import build_agent, get_llm, run_agent
+from agents.schemas import SprintRiskAssessment
 from config import get_settings
+from memory.redis_store import AgentMemory
+from tools.github_tools import get_open_prs, get_recent_commits
 from utils.logger import get_logger
 
 settings = get_settings()
 logger = get_logger(__name__)
 
-RISK_PROMPT = PromptTemplate.from_template("""
-You are Nexus Risk Analyzer — a principal engineer assessing sprint delivery risk.
+AGENT_NAME = "risk_analyzer"
+ALERT_THRESHOLD = 7
 
-Your job:
-1. Fetch all open PRs for the repo using your tools.
-2. Fetch recent commits to assess development velocity.
-3. Analyze:
-   - Number of stale PRs (open > 48h without review)
-   - PRs targeting main/release branches (high impact if broken)
-   - Commit frequency vs. sprint expectations
-   - Any PRs with critical review flags
-4. Output a risk score from 1 to 10:
-   1-3: Healthy sprint, no action needed
-   4-6: Moderate risk, worth watching
-   7-9: High risk, team needs to address blockers
-   10:  Critical, sprint is in danger
+SYSTEM_PROMPT = """You are Nexus Risk Analyzer, a principal engineer assessing
+whether this sprint is going to land.
 
-Previous risk score from last review: {previous_risk_score}
-PR review risk score (just reviewed): {pr_review_risk_score}
+Work in this order:
+1. Call get_open_prs to see the review backlog.
+2. Call get_recent_commits to gauge velocity.
+3. Weigh the evidence and write your assessment.
 
-Format your output EXACTLY as:
-RISK_SCORE: [number 1-10]
-SUMMARY: [2-3 sentence explanation]
-BLOCKERS: [bullet list of specific issues, or "None"]
-RECOMMENDATIONS: [bullet list of actions]
+Signals that matter:
+- Stale PRs: open more than 48 hours with zero review comments. These are the
+  single strongest predictor of a missed sprint.
+- Concentration: one author holding several open PRs, or one reviewer being
+  the bottleneck for everything.
+- Blast radius: PRs targeting main or a release branch are higher stakes than
+  PRs targeting a feature branch.
+- Velocity: has commit activity dropped off compared to earlier in the window?
+- The PR just reviewed scored {pr_review_risk_score}/10 for risk. A dangerous
+  PR entering an already-congested backlog compounds the problem.
 
+Context:
+- Last recorded sprint risk score for this repo: {previous_risk_score}/10.
+
+Be concrete. "Several PRs are stale" is not useful; "PRs #477 and #471 have
+been open 91h and 137h with no review" is. Do not inflate the score — crying
+wolf trains the team to ignore you.
+
+Report the score, a short explanation, the specific blockers, and the actions
+you would take.
+"""
+
+EXTRACT_PROMPT = """Extract a structured sprint risk assessment from this analysis.
+
+Scoring scale:
+- 1-3: healthy, nothing to act on.
+- 4-6: worth watching, no intervention needed yet.
+- 7-9: the team must act now or the sprint slips.
+- 10:  the sprint is already lost without immediate change.
+
+Analysis:
 ---
-Tools: {tools}
-Tool names: {tool_names}
-
-Question: {input}
-Scratchpad: {agent_scratchpad}
-""")
+{analysis}
+---
+"""
 
 
-async def run_risk_analyzer_agent(
-    repo: str,
-    pr_review_risk_score: int,
-) -> dict:
+async def run_risk_analyzer_agent(repo: str, pr_review_risk_score: int = 5) -> dict:
+    """Entry point called by the LangGraph risk_analyzer node."""
     logger.info("risk_analyzer_started", repo=repo)
 
-    memory = AgentMemory(namespace="risk_analyzer")
-    prev_score = await memory.recall(f"risk_score:{repo}") or 5
+    memory = AgentMemory(namespace=AGENT_NAME)
+    previous = await memory.recall(f"risk_score:{repo}")
+    previous_score = previous if isinstance(previous, int) else 5
 
-    llm = ChatGroq(
-        model="llama-3.3-70b-versatile",
-        api_key=settings.groq_api_key,
-        temperature=0,
+    executor = build_agent(
+        name=AGENT_NAME,
+        system_prompt=SYSTEM_PROMPT,
+        tools=[get_open_prs, get_recent_commits],
+        max_iterations=6,
     )
 
-    tools = [get_open_prs, get_recent_commits, post_risk_alert_to_slack]
-
-    agent = create_react_agent(llm=llm, tools=tools, prompt=RISK_PROMPT)
-    executor = AgentExecutor(
-        agent=agent,
-        tools=tools,
-        verbose=True,
-        max_iterations=8,
-        handle_parsing_errors=True,
+    analysis = await run_agent(
+        executor,
+        AGENT_NAME,
+        {
+            "input": (
+                f"Assess sprint delivery risk for the repository {repo}. "
+                f"Look at the open PR backlog and recent commit activity."
+            ),
+            "previous_risk_score": previous_score,
+            "pr_review_risk_score": pr_review_risk_score,
+        },
     )
 
-    result = await executor.ainvoke({
-        "input": (
-            f"Analyze sprint risk for repo {repo}. "
-            f"If risk score is 7 or above, post an alert to Slack immediately."
-        ),
-        "previous_risk_score": prev_score,
-        "pr_review_risk_score": pr_review_risk_score,
-    })
+    assessment = await extract_assessment(analysis)
 
-    output = result.get("output", "")
-    risk_score = _parse_risk_score(output)
+    await memory.save(f"risk_score:{repo}", assessment.risk_score)
 
-    # Persist score for next run comparison
-    await memory.save(f"risk_score:{repo}", risk_score)
+    logger.info(
+        "risk_analyzer_done",
+        repo=repo,
+        risk_score=assessment.risk_score,
+        previous=previous_score,
+    )
 
-    logger.info("risk_analyzer_done", repo=repo, risk_score=risk_score)
     return {
-        "risk_score": risk_score,
-        "risk_summary": output,
-        "alert_sent": risk_score >= 7,
+        "risk_score": assessment.risk_score,
+        "risk_summary": assessment.summary,
+        "assessment": assessment.model_dump(),
+        "previous_risk_score": previous_score,
     }
 
 
-def _parse_risk_score(text: str) -> int:
-    """Extract RISK_SCORE: N from agent output."""
-    for line in text.splitlines():
-        if line.startswith("RISK_SCORE:"):
-            try:
-                return int(line.split(":")[1].strip())
-            except (ValueError, IndexError):
-                pass
-    return 5  # default if parsing fails
+async def extract_assessment(analysis: str) -> SprintRiskAssessment:
+    """Validate the agent's analysis into a SprintRiskAssessment."""
+    if not analysis.strip():
+        return SprintRiskAssessment(
+            risk_score=5, summary="No analysis was produced."
+        )
+
+    try:
+        structured = get_llm().with_structured_output(SprintRiskAssessment)
+        result = await structured.ainvoke(EXTRACT_PROMPT.format(analysis=analysis[:12_000]))
+        if isinstance(result, SprintRiskAssessment):
+            return result
+        return SprintRiskAssessment(**result)
+    except Exception as e:  # pragma: no cover - depends on live model
+        logger.warning("risk_extraction_failed", error=str(e))
+        return SprintRiskAssessment(
+            risk_score=5,
+            summary="Structured assessment unavailable; defaulted to moderate risk.",
+        )

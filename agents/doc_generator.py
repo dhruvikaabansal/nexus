@@ -1,83 +1,87 @@
 """
-Doc Generator Agent — triggered when a PR is merged.
+Doc Generator Agent — fires when a PR merges.
 
-Reads the merged diff and auto-updates/creates documentation:
-  - Updates inline docstrings if functions changed
-  - Appends a CHANGELOG entry
-  - Writes a human-readable summary of what changed and why
-
-This prevents the classic "code changed but docs weren't updated" problem.
+Reads what was merged and produces a changelog entry plus the documentation
+delta a developer would actually need, then shares it in Slack. This closes
+the gap where code lands and the docs quietly go stale.
 """
 
-from langchain_groq import ChatGroq
-from langchain.agents import AgentExecutor, create_react_agent
-from langchain_core.prompts import PromptTemplate
+from __future__ import annotations
+
 import datetime
 
-from tools.github_tools import get_pr_diff, get_pr_metadata, get_repo_file
-from tools.slack_tools import post_review_to_slack
+from agents.llm import build_agent, run_agent
 from config import get_settings
+from tools.github_tools import get_pr_diff, get_pr_metadata, get_repo_file
 from utils.logger import get_logger
 
 settings = get_settings()
 logger = get_logger(__name__)
 
-DOC_PROMPT = PromptTemplate.from_template("""
-You are Nexus Doc Generator — a technical writer with deep engineering knowledge.
+AGENT_NAME = "doc_generator"
 
-A PR was just merged. Your job:
-1. Fetch the PR metadata to understand what was merged and why.
-2. Fetch the PR diff to see what code changed.
-3. Try to read the existing README or relevant docs if available.
-4. Generate:
-   a) A CHANGELOG entry (format: ## [date] - PR #N: Title)
-   b) A documentation update summary (what devs need to know about this change)
-   c) Any new function signatures or API changes to document
+SYSTEM_PROMPT = """You are Nexus Doc Generator, a technical writer who reads
+code fluently.
 
-Be precise. Output only what changed — don't repeat existing docs.
-Focus on: new functions, changed interfaces, new environment variables,
-new endpoints, breaking changes.
+A pull request just merged. Work in this order:
+1. Call get_pr_metadata to learn what merged and why.
+2. Call get_pr_diff to see the actual change.
+3. Call get_repo_file on README.md, and on CHANGELOG.md if it exists, so your
+   output matches the existing voice and format rather than inventing one.
+4. Write the changelog entry and documentation update as your final answer.
+   Do not call any tool to send it — posting is handled for you.
 
----
-Tools: {tools}
-Tool names: {tool_names}
+Today is {today}.
 
-Question: {input}
-Scratchpad: {agent_scratchpad}
-""")
+Produce exactly two sections:
+
+**CHANGELOG entry** — one entry in the repository's existing changelog style.
+If there is no existing style, use: `## [{today}] PR #<number> — <title>`
+followed by bullet points.
+
+**Documentation update** — only what a developer who did not read this diff
+needs to know. Specifically:
+- New or changed function and endpoint signatures.
+- New environment variables or configuration.
+- Breaking changes, and what callers must do about them.
+- New failure modes.
+
+Rules:
+- Do not restate documentation that already exists.
+- Do not describe internal refactors that change no external behaviour. If the
+  merge needs no documentation, say "No documentation changes required" and
+  explain why in one line.
+- Write in the imperative, present tense, like real release notes.
+"""
 
 
 async def run_doc_generator_agent(repo: str, pr_number: int) -> dict:
+    """Entry point called by the LangGraph doc_generator node."""
     logger.info("doc_generator_started", repo=repo, pr=pr_number)
 
-    llm = ChatGroq(
-        model="llama-3.3-70b-versatile",
-        api_key=settings.groq_api_key,
-        temperature=0,
-    )
-
-    tools = [get_pr_diff, get_pr_metadata, get_repo_file]
-
-    agent = create_react_agent(llm=llm, tools=tools, prompt=DOC_PROMPT)
-    executor = AgentExecutor(
-        agent=agent,
-        tools=tools,
-        verbose=True,
+    executor = build_agent(
+        name=AGENT_NAME,
+        system_prompt=SYSTEM_PROMPT,
+        # Read tools only — the node handles delivery. See standup_writer.py
+        # for why sending is not the model's job.
+        tools=[get_pr_diff, get_pr_metadata, get_repo_file],
         max_iterations=8,
-        handle_parsing_errors=True,
     )
 
-    result = await executor.ainvoke({
-        "input": (
-            f"PR #{pr_number} was just merged into {repo}. "
-            f"Generate the documentation update and CHANGELOG entry for this merge. "
-            f"Try to read the existing README.md for context."
-        ),
-    })
+    doc_update = await run_agent(
+        executor,
+        AGENT_NAME,
+        {
+            "input": (
+                f"Pull request #{pr_number} just merged into {repo}. "
+                f"Write the changelog entry and documentation update."
+            ),
+            "today": datetime.date.today().isoformat(),
+        },
+    )
 
-    output = result.get("output", "")
     logger.info("doc_generator_done", repo=repo, pr=pr_number)
     return {
-        "doc_update": output,
-        "generated_at": datetime.datetime.now().isoformat(),
+        "doc_update": doc_update,
+        "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }

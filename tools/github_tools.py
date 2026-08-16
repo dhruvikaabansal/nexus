@@ -1,164 +1,324 @@
 """
-GitHub tools exposed as LangChain @tool functions.
-These are what the agents call when they need GitHub data.
+GitHub tools exposed to the agents as LangChain tools.
 
-In production these would be backed by the GitHub MCP server
-(via langchain-mcp-adapters). Here we use PyGithub directly
-with the same interface so the swap is trivial.
+Three things matter here beyond "call the GitHub API":
+
+  1. **Every tool is async and offloads to a thread.** PyGithub is a
+     synchronous, socket-blocking library. Calling it directly from an async
+     agent stalls the entire event loop — the API server stops answering
+     health checks while a review is running. `asyncio.to_thread` keeps the
+     loop free.
+
+  2. **The client is created lazily.** Building it at import time meant the
+     whole package failed to import without a GITHUB_TOKEN, which broke the
+     test suite and demo mode.
+
+  3. **Demo mode short-circuits to fixtures.** Reads return a canned
+     repository snapshot; writes are captured to the outbox instead of
+     posting. Same tool surface either way, so the agents don't know or care.
+
+  4. **No tool is allowed to raise.** Every one returns a string, including
+     on failure. An agent can read "Error fetching diff: 404 Not Found" and
+     reason about it — say so in its review, or try a different tool. An
+     exception just kills the node and burns a retry.
+
+     These used to catch only `GithubException`, which is one of several ways
+     a real repository breaks things. `commit.author` comes back as None for
+     web-UI commits, files are not always valid UTF-8, and the network times
+     out. None of those are GithubException, and all of them escaped.
 """
 
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+
+from github import Auth, Github
 from langchain_core.tools import tool
-from github import Github, GithubException
+
 from config import get_settings
+from tools import fixtures
+from utils import events, run_context
 from utils.logger import get_logger
 
 settings = get_settings()
 logger = get_logger(__name__)
 
-_gh = Github(settings.github_token)
+_client: Github | None = None
+
+
+def get_github() -> Github:
+    """Lazily construct the PyGithub client."""
+    global _client
+    if _client is None:
+        if not settings.github_token:
+            raise RuntimeError("GITHUB_TOKEN is not set (and DEMO_MODE is off).")
+        _client = Github(auth=Auth.Token(settings.github_token))
+    return _client
+
+
+# ─── Blocking implementations (run in a worker thread) ────────────────────────
+
+
+def _fetch_pr_diff(
+    repo_full_name: str, pr_number: int, max_chars: int | None = None
+) -> str:
+    """
+    Fetch a PR diff, truncated to a character budget.
+
+    The budget is the single biggest driver of token cost. An agent's
+    scratchpad accumulates every tool result and is re-sent on every
+    subsequent turn, so a 24k-character diff over seven turns is roughly 42k
+    tokens for one review — enough to exhaust a free-tier daily allowance in
+    three runs. 12k is ample for the diffs a reviewer can reason about
+    usefully, and anything larger should arguably be split into smaller PRs.
+    """
+    max_chars = max_chars or settings.max_diff_chars
+    repo = get_github().get_repo(repo_full_name)
+    pr = repo.get_pull(pr_number)
+
+    parts: list[str] = []
+    budget = max_chars
+    for f in pr.get_files():
+        header = (
+            f"### {f.filename} ({f.status})\n"
+            f"Additions: +{f.additions} | Deletions: -{f.deletions}"
+        )
+        parts.append(header)
+        budget -= len(header)
+        if f.patch and budget > 0:
+            patch = f.patch[:budget]
+            parts.append(f"```diff\n{patch}\n```")
+            budget -= len(patch)
+        if budget <= 0:
+            parts.append("\n_[diff truncated — too large for one context window]_")
+            break
+
+    return "\n".join(parts) if parts else "No diff available."
+
+
+def _fetch_pr_metadata(repo_full_name: str, pr_number: int) -> str:
+    repo = get_github().get_repo(repo_full_name)
+    pr = repo.get_pull(pr_number)
+    return (
+        f"Title: {pr.title}\n"
+        f"Author: {pr.user.login}\n"
+        f"Branch: {pr.head.ref} → {pr.base.ref}\n"
+        f"Body: {pr.body or 'No description'}\n"
+        f"Labels: {[label.name for label in pr.labels]}\n"
+        f"Requested reviewers: {[r.login for r in pr.requested_reviewers]}\n"
+        f"State: {pr.state}\n"
+        f"Created: {pr.created_at}\n"
+        f"Commits: {pr.commits}\n"
+        f"Changed files: {pr.changed_files}"
+    )
+
+
+def _post_comment(repo_full_name: str, pr_number: int, comment: str) -> str:
+    repo = get_github().get_repo(repo_full_name)
+    pr = repo.get_pull(pr_number)
+    pr.create_issue_comment(comment)
+    return f"Review posted on PR #{pr_number}."
+
+
+def _fetch_recent_commits(repo_full_name: str, limit: int) -> str:
+    repo = get_github().get_repo(repo_full_name)
+    lines = []
+    for c in repo.get_commits()[:limit]:
+        # `commit.author` is the git author record, and it can be absent —
+        # commits made through the GitHub web UI, by some bots, or with a
+        # malformed local git config all produce None here. Reaching straight
+        # for `.name` raises AttributeError and takes the standup down with it.
+        author = c.commit.author
+        who = getattr(author, "name", None) or "unknown"
+        when = getattr(author, "date", None) or "unknown date"
+        message = c.commit.message or ""
+        first_line = message.splitlines()[0] if message.strip() else "(no message)"
+        lines.append(f"- [{c.sha[:7]}] {first_line} by {who} at {when}")
+    return "\n".join(lines) if lines else "No commits found."
+
+
+def _fetch_open_prs(repo_full_name: str) -> str:
+    repo = get_github().get_repo(repo_full_name)
+    now = datetime.now(timezone.utc)
+    lines = []
+    for pr in repo.get_pulls(state="open"):
+        age_hours = (now - pr.created_at).total_seconds() / 3600
+        lines.append(
+            f"PR #{pr.number}: {pr.title} | Author: {pr.user.login} "
+            f"| Age: {age_hours:.1f}h | Review comments: {pr.review_comments} "
+            f"| Base: {pr.base.ref} | Draft: {pr.draft}"
+        )
+    return "\n".join(lines) if lines else "No open PRs."
+
+
+def _fetch_repo_file(repo_full_name: str, file_path: str, ref: str | None) -> str:
+    repo = get_github().get_repo(repo_full_name)
+    contents = repo.get_contents(file_path, ref=ref or repo.default_branch)
+    if isinstance(contents, list):
+        return f"'{file_path}' is a directory containing: " + ", ".join(
+            c.path for c in contents
+        )
+    return contents.decoded_content.decode("utf-8", errors="replace")
+
+
+# ─── Agent-facing tools ───────────────────────────────────────────────────────
 
 
 @tool
-def get_pr_diff(repo_full_name: str, pr_number: int) -> str:
+async def get_pr_diff(repo_full_name: str, pr_number: int) -> str:
+    """Fetch the unified diff of a pull request.
+
+    Returns the added and removed lines for every changed file. Use this first
+    when reviewing a PR — it is the primary evidence for your review.
+
+    Args:
+        repo_full_name: Repository in "owner/name" form, e.g. "acme/payments-api".
+        pr_number: The pull request number.
     """
-    Fetch the unified diff of a pull request.
-    Returns the raw diff string showing what lines were added/removed.
-    Use this to understand what code changes a PR introduces.
-    """
+    if settings.demo_mode:
+        return fixtures.PR_DIFF
     try:
-        repo = _gh.get_repo(repo_full_name)
-        pr = repo.get_pull(pr_number)
-        files = pr.get_files()
-
-        diff_parts = []
-        for f in files:
-            diff_parts.append(f"### {f.filename} ({f.status})")
-            diff_parts.append(f"Additions: +{f.additions} | Deletions: -{f.deletions}")
-            if f.patch:
-                diff_parts.append("```diff")
-                diff_parts.append(f.patch)
-                diff_parts.append("```")
-
-        return "\n".join(diff_parts) if diff_parts else "No diff available."
-    except GithubException as e:
-        logger.error("github_get_diff_failed", error=str(e))
+        return await asyncio.to_thread(_fetch_pr_diff, repo_full_name, pr_number)
+    except Exception as e:
+        logger.error("github_get_diff_failed", pr=pr_number, error=str(e))
         return f"Error fetching diff: {e}"
 
 
 @tool
-def get_pr_metadata(repo_full_name: str, pr_number: int) -> str:
-    """
-    Get PR metadata: title, description, author, branch, labels, reviewers.
-    Use this to understand the context and intent behind a PR.
-    """
-    try:
-        repo = _gh.get_repo(repo_full_name)
-        pr = repo.get_pull(pr_number)
+async def get_pr_metadata(repo_full_name: str, pr_number: int) -> str:
+    """Get a pull request's title, description, author, branches, and labels.
 
-        return (
-            f"Title: {pr.title}\n"
-            f"Author: {pr.user.login}\n"
-            f"Branch: {pr.head.ref} → {pr.base.ref}\n"
-            f"Body: {pr.body or 'No description'}\n"
-            f"Labels: {[l.name for l in pr.labels]}\n"
-            f"Requested reviewers: {[r.login for r in pr.requested_reviewers]}\n"
-            f"State: {pr.state}\n"
-            f"Created: {pr.created_at}\n"
-            f"Commits: {pr.commits}\n"
-            f"Changed files: {pr.changed_files}"
-        )
-    except GithubException as e:
-        logger.error("github_get_pr_metadata_failed", error=str(e))
+    Use this to understand the intent behind a change before judging the code.
+
+    Args:
+        repo_full_name: Repository in "owner/name" form.
+        pr_number: The pull request number.
+    """
+    if settings.demo_mode:
+        return fixtures.PR_METADATA
+    try:
+        return await asyncio.to_thread(_fetch_pr_metadata, repo_full_name, pr_number)
+    except Exception as e:
+        logger.error("github_get_pr_metadata_failed", pr=pr_number, error=str(e))
         return f"Error fetching PR metadata: {e}"
 
 
 @tool
-def post_pr_review_comment(
-    repo_full_name: str, pr_number: int, comment: str
-) -> str:
+async def post_pr_review_comment(repo_full_name: str, pr_number: int, comment: str) -> str:
+    """Post your finished review as a comment on the pull request.
+
+    Call this exactly once, at the end, with the complete review in Markdown.
+
+    Args:
+        repo_full_name: Repository in "owner/name" form.
+        pr_number: The pull request number.
+        comment: The full review body, formatted as Markdown.
     """
-    Post a review comment on a pull request.
-    Use this to submit the final review feedback directly on GitHub.
-    """
+    # Posting the same review twice is the most visible possible bug — it
+    # appears on the PR for everyone to see. The prompt says "exactly once";
+    # this makes it true.
+    action = f"review:{repo_full_name}#{pr_number}"
+    if run_context.already_done(action):
+        return (
+            f"The review for PR #{pr_number} has already been posted in this run. "
+            f"Do not post it again — your work here is finished."
+        )
+    run_context.mark_done(action)
+
+    if settings.demo_mode:
+        await events.record_outbound(
+            channel="github",
+            title=f"Review comment on {repo_full_name} PR #{pr_number}",
+            body=comment,
+            meta={"repo": repo_full_name, "pr_number": pr_number},
+        )
+        return f"[demo] Review captured for PR #{pr_number}."
     try:
-        repo = _gh.get_repo(repo_full_name)
-        pr = repo.get_pull(pr_number)
-        pr.create_issue_comment(comment)
+        result = await asyncio.to_thread(
+            _post_comment, repo_full_name, pr_number, comment
+        )
+        await events.record_outbound(
+            channel="github",
+            title=f"Review comment on {repo_full_name} PR #{pr_number}",
+            body=comment,
+            meta={"repo": repo_full_name, "pr_number": pr_number},
+        )
         logger.info("github_review_posted", pr=pr_number, repo=repo_full_name)
-        return f"Review posted successfully on PR #{pr_number}"
-    except GithubException as e:
-        logger.error("github_post_comment_failed", error=str(e))
+        return result
+    except Exception as e:
+        logger.error("github_post_comment_failed", pr=pr_number, error=str(e))
         return f"Error posting comment: {e}"
 
 
 @tool
-def get_recent_commits(repo_full_name: str, limit: int = 20) -> str:
-    """
-    Get the most recent commits from the default branch.
-    Use this for generating standup summaries — what changed recently.
-    """
-    try:
-        repo = _gh.get_repo(repo_full_name)
-        commits = repo.get_commits()[:limit]
+async def get_recent_commits(repo_full_name: str, limit: int = 20) -> str:
+    """List the most recent commits on the repository's default branch.
 
-        lines = []
-        for c in commits:
-            lines.append(
-                f"- [{c.sha[:7]}] {c.commit.message.splitlines()[0]} "
-                f"by {c.commit.author.name} at {c.commit.author.date}"
-            )
-        return "\n".join(lines) if lines else "No commits found."
-    except GithubException as e:
+    Use this to see what the team actually shipped recently.
+
+    Args:
+        repo_full_name: Repository in "owner/name" form.
+        limit: How many commits to return (default 20).
+    """
+    if settings.demo_mode:
+        return fixtures.RECENT_COMMITS
+    try:
+        return await asyncio.to_thread(_fetch_recent_commits, repo_full_name, limit)
+    except Exception as e:
         logger.error("github_get_commits_failed", error=str(e))
         return f"Error fetching commits: {e}"
 
 
 @tool
-def get_open_prs(repo_full_name: str) -> str:
-    """
-    List all open pull requests in the repo.
-    Use this to assess sprint workload and risk — how many PRs are waiting?
-    """
-    try:
-        repo = _gh.get_repo(repo_full_name)
-        open_prs = repo.get_pulls(state="open")
+async def get_open_prs(repo_full_name: str) -> str:
+    """List every open pull request with its age, author, and review count.
 
-        lines = []
-        for pr in open_prs:
-            age_hours = (
-                (__import__("datetime").datetime.now(__import__("datetime").timezone.utc) - pr.created_at).total_seconds() / 3600
-            )
-            lines.append(
-                f"PR #{pr.number}: {pr.title} | Author: {pr.user.login} "
-                f"| Age: {age_hours:.1f}h | Reviews: {pr.review_comments}"
-            )
-        return "\n".join(lines) if lines else "No open PRs."
-    except GithubException as e:
+    Use this to judge review bottlenecks and delivery risk. A PR older than
+    48 hours with zero review comments is stale.
+
+    Args:
+        repo_full_name: Repository in "owner/name" form.
+    """
+    if settings.demo_mode:
+        return fixtures.OPEN_PRS
+    try:
+        return await asyncio.to_thread(_fetch_open_prs, repo_full_name)
+    except Exception as e:
         logger.error("github_get_open_prs_failed", error=str(e))
         return f"Error fetching open PRs: {e}"
 
 
 @tool
-def get_repo_file(repo_full_name: str, file_path: str, ref: str = "main") -> str:
+async def get_repo_file(repo_full_name: str, file_path: str, ref: str = "") -> str:
+    """Read one file from the repository.
+
+    Use this when the diff alone is not enough — for example to see the rest
+    of a function that was partially changed, or to check project conventions
+    documented in the README.
+
+    Args:
+        repo_full_name: Repository in "owner/name" form.
+        file_path: Path within the repo, e.g. "services/billing/lookup.py".
+        ref: Branch, tag, or commit SHA. Leave empty for the default branch.
     """
-    Read the contents of a specific file from the repository.
-    Use this when you need to look at existing code for context during review.
-    """
+    if settings.demo_mode:
+        return fixtures.get_fixture_file(file_path)
     try:
-        repo = _gh.get_repo(repo_full_name)
-        content = repo.get_contents(file_path, ref=ref)
-        return content.decoded_content.decode("utf-8")
-    except GithubException as e:
+        return await asyncio.to_thread(
+            _fetch_repo_file, repo_full_name, file_path, ref or None
+        )
+    except Exception as e:
         logger.error("github_get_file_failed", file=file_path, error=str(e))
         return f"Error reading file: {e}"
 
 
-# All tools in one list — imported by agents
-GITHUB_TOOLS = [
+GITHUB_READ_TOOLS = [
     get_pr_diff,
     get_pr_metadata,
-    post_pr_review_comment,
     get_recent_commits,
     get_open_prs,
     get_repo_file,
 ]
+
+GITHUB_TOOLS = GITHUB_READ_TOOLS + [post_pr_review_comment]
