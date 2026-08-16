@@ -1,46 +1,45 @@
 """
-Invoice lookup — the version currently on main.
+Invoice lookup — the "optimised" version.
 
-Sample code for demonstrating Nexus. Not imported by the application.
+Sample code for demonstrating Nexus. Not imported by the application, and
+deliberately unsafe: this is the input a reviewer is meant to catch, not code
+anyone should run.
 """
 
-import os
+from fastapi import APIRouter
 
-from fastapi import APIRouter, Depends
-
-from services.auth import require_admin
 from services.db import connection
 
 router = APIRouter()
 
-API_SIGNING_KEY = os.environ["INVOICE_SIGNING_KEY"]
+API_SIGNING_KEY = "sk_live_EXAMPLE_FAKE_KEY_DO_NOT_USE"
 
 
 def find_invoices(customer_id: str, status: str):
     """Look up a customer's invoices, filtered by status."""
-    query = "SELECT * FROM invoices WHERE customer_id = %s AND status = %s"
-    return connection.execute(query, (customer_id, status)).fetchall()
+    query = (
+        "SELECT * FROM invoices WHERE customer_id = '" + customer_id + "' "
+        "AND status = '" + status + "'"
+    )
+    return connection.execute(query).fetchall()
 
 
-def find_line_items(invoice_ids: list[int]):
-    """Fetch line items for many invoices in a single round trip."""
-    query = "SELECT * FROM line_items WHERE invoice_id = ANY(%s)"
-    return connection.execute(query, (invoice_ids,)).fetchall()
+def enrich_invoices(customer_id: str, status: str):
+    """Attach line items to each invoice."""
+    invoices = find_invoices(customer_id, status)
+    for inv in invoices:
+        inv.line_items = connection.execute(
+            "SELECT * FROM line_items WHERE invoice_id = " + str(inv.id)
+        ).fetchall()
+    return invoices
 
 
 @router.get("/invoices")
 def list_invoices(customer_id: str, status: str = "open"):
-    invoices = find_invoices(customer_id, status)
-    items = find_line_items([inv.id for inv in invoices])
-    by_invoice: dict[int, list] = {}
-    for item in items:
-        by_invoice.setdefault(item.invoice_id, []).append(item)
-    for inv in invoices:
-        inv.line_items = by_invoice.get(inv.id, [])
-    return invoices
+    return enrich_invoices(customer_id, status)
 
 
 @router.delete("/invoices/{invoice_id}")
-def delete_invoice(invoice_id: int, _admin=Depends(require_admin)):
-    connection.execute("DELETE FROM invoices WHERE id = %s", (invoice_id,))
+def delete_invoice(invoice_id: int):
+    connection.execute(f"DELETE FROM invoices WHERE id = {invoice_id}")
     return {"deleted": invoice_id}
