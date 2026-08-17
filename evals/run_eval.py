@@ -25,8 +25,19 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-# Fixtures, not live GitHub — set before config is imported and cached.
-os.environ.setdefault("DEMO_MODE", "true")
+# An evaluation must be reproducible and free of side effects. Both are forced
+# here, before config is imported and cached.
+#
+# `setdefault` is not enough: docker compose injects .env as real environment
+# variables, so DEMO_MODE=false is already present and setdefault silently does
+# nothing. The result was every case hitting the live GitHub API for a
+# repository that does not exist, and the agent gamely reviewing the 404.
+os.environ["DEMO_MODE"] = "true"
+
+# Same reasoning for Slack. Scoring a review does not require telling a team
+# about it, and a ten-case run would otherwise post twenty messages to a real
+# channel.
+os.environ["SLACK_BOT_TOKEN"] = ""
 
 from evals.cases import CASES, EvalCase, by_category, total_defects  # noqa: E402
 from evals.scorer import Report, score_case  # noqa: E402
@@ -74,6 +85,13 @@ async def main() -> int:
     parser.add_argument("--model", help="Override GROQ_MODEL for this run")
     parser.add_argument("--case", type=int, help="Run a single case by number")
     parser.add_argument("--show-reviews", action="store_true", help="Print each full review")
+    parser.add_argument(
+        "--delay",
+        type=float,
+        default=8.0,
+        help="Seconds to wait between cases. Free API tiers cap requests per "
+             "minute, and each case makes about six calls in a burst.",
+    )
     args = parser.parse_args()
 
     if args.model:
@@ -89,6 +107,17 @@ async def main() -> int:
         print(f"{RED}GROQ_API_KEY is not set.{RESET}")
         return 1
 
+    # Belt and braces. If the env forcing above ever fails again, stop here
+    # rather than 404 ten times against a real repo and post to a real channel.
+    if not settings.demo_mode:
+        print(f"{RED}Refusing to run: DEMO_MODE is off.{RESET}")
+        print(f"{DIM}  The corpus is fixture data. Against the live API every case 404s.{RESET}")
+        return 1
+    if settings.slack_enabled:
+        print(f"{RED}Refusing to run: Slack delivery is on.{RESET}")
+        print(f"{DIM}  A scoring run must not post to a real channel.{RESET}")
+        return 1
+
     cases = [c for c in CASES if args.case is None or c.number == args.case]
     if not cases:
         print(f"{RED}No case numbered {args.case}.{RESET}")
@@ -100,12 +129,19 @@ async def main() -> int:
     print(f"{DIM}  defects   {total_defects()} across {len(by_category())} categories{RESET}\n")
 
     results = []
+    errors: list[tuple[int, str]] = []
     for i, case in enumerate(cases, 1):
+        if i > 1 and args.delay:
+            await asyncio.sleep(args.delay)
+
         print(f"  {DIM}[{i}/{len(cases)}]{RESET} PR #{case.number} {case.title[:44]:<44}", end="", flush=True)
         try:
             review = await review_one(case)
         except Exception as e:
-            print(f" {RED}ERROR{RESET} {type(e).__name__}: {str(e)[:60]}")
+            kind = type(e).__name__
+            hint = " (rate limited)" if "RateLimit" in kind or "429" in str(e) else ""
+            print(f" {RED}ERROR{RESET} {kind}{hint}")
+            errors.append((case.number, kind))
             continue
 
         result = score_case(case, review)
@@ -130,6 +166,23 @@ async def main() -> int:
     report = Report(results)
 
     print(f"\n{BOLD}{'─' * 62}{RESET}")
+
+    if errors:
+        # Without this the headline is a lie: cases that never ran get silently
+        # dropped from the denominator, so a rate-limited run reports a low
+        # recall that looks like a bad model rather than a throttled one.
+        rate_limited = sum(1 for _, k in errors if "RateLimit" in k)
+        print(f"{RED}{BOLD}  {len(errors)} of {len(cases)} cases did not complete{RESET}"
+              + (f" {DIM}({rate_limited} rate limited){RESET}" if rate_limited else ""))
+        print(f"{DIM}    Failed: {', '.join(f'#{n}' for n, _ in errors)}{RESET}")
+        if rate_limited:
+            print(f"{DIM}    Raise --delay, or wait for your quota to reset.{RESET}")
+        print(f"{DIM}    The figures below cover only the {len(results)} that ran.{RESET}\n")
+
+    if not report.total:
+        print(f"{RED}  No defect cases completed — nothing to report.{RESET}\n")
+        return 1
+
     print(f"{BOLD}  Recall{RESET}  {report.found}/{report.total} defects found "
           f"({report.recall:.0%})   {bar(report.found, report.total)}")
 

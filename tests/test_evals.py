@@ -23,6 +23,39 @@ SQLI = Defect(
 )
 
 
+class TestRunnerIsSafe:
+    """
+    Regression: the runner used `os.environ.setdefault("DEMO_MODE", "true")`.
+    Docker compose injects .env as real environment variables, so with
+    DEMO_MODE=false already set, setdefault did nothing — every case hit the
+    live GitHub API for a repository that does not exist, and Slack delivery
+    was still on, so a ten-case run posted twenty messages to a real channel.
+
+    An evaluation must be reproducible and free of side effects.
+    """
+
+    def test_demo_mode_is_forced_not_defaulted(self):
+        import pathlib
+
+        source = pathlib.Path("evals/run_eval.py").read_text(encoding="utf-8")
+        assert 'os.environ["DEMO_MODE"] = "true"' in source
+        assert 'setdefault("DEMO_MODE"' not in source
+
+    def test_slack_delivery_is_disabled(self):
+        import pathlib
+
+        source = pathlib.Path("evals/run_eval.py").read_text(encoding="utf-8")
+        assert 'os.environ["SLACK_BOT_TOKEN"] = ""' in source
+
+    def test_runner_refuses_to_run_unsafely(self):
+        """A guard in main() as well, in case the env forcing ever breaks."""
+        import pathlib
+
+        source = pathlib.Path("evals/run_eval.py").read_text(encoding="utf-8")
+        assert "Refusing to run: DEMO_MODE is off" in source
+        assert "Refusing to run: Slack delivery is on" in source
+
+
 class TestCorpus:
     def test_corpus_has_clean_cases(self):
         """
