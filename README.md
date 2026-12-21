@@ -131,8 +131,8 @@ may or may not choose to do.
 
 ## Reliability
 
-The queue is the part of this system most likely to be asked about in an
-interview, so it is worth being precise about what it guarantees.
+The queue is the part of this system that has to be right, so here is exactly
+what it guarantees.
 
 ```
 Normal:          main → processing → agents run → done
@@ -317,8 +317,6 @@ Three things make the numbers mean something:
 
 ## Understanding the code
 
-- [`CODE_GUIDE.md`](CODE_GUIDE.md) — the six files that matter, in reading
-  order, and why each decision was made.
 - [`RUNBOOK.md`](RUNBOOK.md) — getting it running, including against your own
   repository.
 
