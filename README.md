@@ -120,12 +120,12 @@ may or may not choose to do.
 |---|---|---|
 | Orchestration | LangGraph | Conditional routing between agents as a real state machine |
 | Agents | LangChain tool-calling agents | Native multi-argument tool calls (see the note below) |
-| LLM | Groq — `llama-3.3-70b-versatile` | Fast enough that a full review finishes inside a webhook's patience, and free to run |
+| LLM | Groq — `openai/gpt-oss-120b` | Fast enough that a full review finishes inside a webhook's patience, and free to run |
 | Structured output | Pydantic + `with_structured_output` | Risk scores are validated integers, not parsed prose |
 | Queue | Redis `BRPOPLPUSH` | At-least-once delivery with crash recovery |
 | API | FastAPI | Async webhook receiver with HMAC verification |
 | Observability | Custom event bus + LangSmith | Live dashboard for humans, full traces for debugging |
-| Tests | pytest + fakeredis | 154 tests, no service containers required |
+| Tests | pytest + fakeredis | 169 tests, no service containers required |
 
 ---
 
@@ -209,6 +209,7 @@ cp .env.example .env
 | `DEMO_MODE` | — | `true` for fixtures, `false` for live |
 | `GITHUB_TOKEN` | live only | PAT with `repo` scope |
 | `GITHUB_WEBHOOK_SECRET` | for webhooks | `openssl rand -hex 32` |
+| `NEXUS_API_KEY` | live only | Sent as `X-API-Key` to `/trigger/*` and `/api/demo/*`. Without it they are disabled in live mode |
 | `SLACK_BOT_TOKEN` | optional | Bot token with `chat:write`. Without it, messages appear on the dashboard but are not delivered |
 | `SLACK_CHANNEL_ID` | with Slack | Target channel |
 | `LANGCHAIN_API_KEY` | optional | Enables LangSmith traces |
@@ -299,6 +300,9 @@ docker compose run --rm tools python -m evals.run_eval
     needs project context  0/1
 ```
 
+These numbers were measured on the previous default model, which Groq has since
+retired. Re-run the command above to score the current one.
+
 Three things make the numbers mean something:
 
 - **Clean pull requests are scored too.** Recall on its own is gamed by
@@ -328,7 +332,7 @@ Everything runs in a container, so nothing needs installing on your machine —
 and the Python version you happen to have doesn't matter.
 
 ```bash
-docker compose run --rm tools pytest              # 154 tests
+docker compose run --rm tools pytest              # 169 tests
 docker compose run --rm tools python doctor.py    # check every credential
 docker compose run --rm tools ruff check .        # lint
 docker compose run --rm tools pytest --cov=.      # with coverage
@@ -379,7 +383,7 @@ nexus/
 │
 ├── memory/redis_store.py     Agent long-term memory
 ├── utils/events.py           Event bus feeding the dashboard
-└── tests/                    154 tests
+└── tests/                    169 tests
 ```
 
 ---

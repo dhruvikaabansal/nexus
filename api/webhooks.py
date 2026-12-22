@@ -12,11 +12,12 @@ import hashlib
 import hmac
 import json
 
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 
+from api.auth import require_api_key
 from config import get_settings
 from utils.logger import get_logger
-from workers.producer import enqueue_event
+from workers.producer import build_manual_job_id, enqueue_event
 
 router = APIRouter()
 settings = get_settings()
@@ -98,7 +99,7 @@ async def github_webhook(request: Request):
         "delivery_id": delivery_id,
     }
 
-    if action in ("opened", "reopened", "ready_for_review"):
+    if action in ("opened", "reopened", "ready_for_review", "synchronize"):
         if pr.get("draft") and action != "ready_for_review":
             return {"status": "ignored", "reason": "draft PR"}
         job_id = await enqueue_event("pr_opened", base)
@@ -114,7 +115,7 @@ async def github_webhook(request: Request):
     return {"status": "ignored", "event": gh_event, "action": action}
 
 
-@router.post("/trigger/standup")
+@router.post("/trigger/standup", dependencies=[Depends(require_api_key)])
 async def trigger_standup(repo: str):
     """Trigger a standup on demand. Point a cron job or scheduler at this."""
     job_id = await enqueue_event("schedule_standup", {"repo": repo})
@@ -122,7 +123,7 @@ async def trigger_standup(repo: str):
     return {"status": "queued", "event": "schedule_standup", "job_id": job_id}
 
 
-@router.post("/trigger/review")
+@router.post("/trigger/review", dependencies=[Depends(require_api_key)])
 async def trigger_review(repo: str, pr_number: int, author: str = "unknown"):
     """
     Review a specific PR on demand.
@@ -130,8 +131,8 @@ async def trigger_review(repo: str, pr_number: int, author: str = "unknown"):
     Useful for backfilling reviews on PRs opened before Nexus was installed,
     and for driving the demo without a live webhook tunnel.
     """
+    payload = {"repo": repo, "pr_number": pr_number, "author": author}
     job_id = await enqueue_event(
-        "pr_opened",
-        {"repo": repo, "pr_number": pr_number, "author": author},
+        "pr_opened", payload, job_id=build_manual_job_id("pr_opened", payload)
     )
     return {"status": "queued", "event": "pr_opened", "job_id": job_id}

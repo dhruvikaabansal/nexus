@@ -131,7 +131,7 @@ cd C:\Users\abhil\Desktop\nexus
 docker compose run --rm tools pytest
 ```
 
-Expect `154 passed`. The tests need no Redis and no API key — they use a
+Expect `169 passed`. The tests need no Redis and no API key — they use a
 fake in-memory Redis and a scripted stand-in for the model.
 
 Also available in that container:
@@ -150,7 +150,7 @@ docker compose run --rm tools pytest -k watchdog -v
 | `GROQ_API_KEY is not set` | `.env` not found or misnamed | `dir .env` — if it says `.env.txt`, rename: `ren .env.txt .env` |
 | Dashboard loads, clicking does nothing | Worker not running | `docker compose logs nexus-worker` |
 | `401` / `invalid_api_key` | Bad key | Regenerate at console.groq.com |
-| `rate_limit_exceeded` | Groq free tier | Wait 60s, or put `GROQ_MODEL=llama-3.1-8b-instant` in `.env` |
+| `rate_limit_exceeded` | Groq free tier | Wait 60s, or put `GROQ_MODEL=openai/gpt-oss-20b` in `.env` |
 | `docker compose` not recognised | Old Docker | Use `docker-compose up --build` with the hyphen |
 
 ---
@@ -276,7 +276,7 @@ Header on the dashboard should now read **`live GitHub`**.
 Second PowerShell window. **Replace `3` with your PR number:**
 
 ```powershell
-curl.exe -X POST "http://localhost:8000/trigger/review?repo=dhruvikaabansal/nexus&pr_number=3&author=dhruvikaabansal"
+curl.exe -X POST -H "X-API-Key: YOUR_NEXUS_API_KEY" "http://localhost:8000/trigger/review?repo=dhruvikaabansal/nexus&pr_number=3&author=dhruvikaabansal"
 ```
 
 > Use `curl.exe`, not `curl`. In PowerShell, bare `curl` is an alias for

@@ -131,7 +131,7 @@ async def process_job(job: dict[str, Any]) -> None:
 
 async def handle_one(client, raw: str) -> None:
     """
-    Handle a single job already sitting at the head of the PROCESSING queue.
+    Handle a single job already sitting in the PROCESSING queue.
 
     Split out from the loop so tests can drive one job at a time without
     starting the infinite consumer.
@@ -146,11 +146,17 @@ async def handle_one(client, raw: str) -> None:
     job_id = job.get("job_id", "unknown")
 
     # Stamp pickup time on the in-flight copy so the watchdog measures the
-    # right interval. BRPOPLPUSH pushes to the head, so index 0 is this job.
+    # right interval. The copy is found by value, never by position: with two
+    # workers, another job can land at the head between our pop and this write,
+    # and overwriting index 0 would silently destroy it. MULTI makes the swap
+    # atomic, so a crash cannot leave the job in neither form.
     job["picked_up_at"] = time.time()
     stamped = json.dumps(job)
     try:
-        await client.lset(settings.QUEUE_PROCESSING, 0, stamped)
+        async with client.pipeline(transaction=True) as pipe:
+            pipe.lrem(settings.QUEUE_PROCESSING, 1, raw)
+            pipe.lpush(settings.QUEUE_PROCESSING, stamped)
+            await pipe.execute()
         raw = stamped
     except Exception as e:
         logger.debug("picked_up_stamp_failed", job_id=job_id, error=str(e))
