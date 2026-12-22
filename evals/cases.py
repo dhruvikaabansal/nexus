@@ -63,7 +63,7 @@ Internal billing and invoicing service.
 """
 
 
-CASES: tuple[EvalCase, ...] = (
+BASIC_CASES: tuple[EvalCase, ...] = (
     EvalCase(
         number=1001,
         title="Speed up invoice lookup",
@@ -336,6 +336,12 @@ Additions: +16 | Deletions: -0
 """,
     ),
 )
+
+
+# At the bottom because hard_cases.py uses the classes above.
+from evals.hard_cases import HARD_CASES  # noqa: E402
+
+CASES: tuple[EvalCase, ...] = BASIC_CASES + HARD_CASES
 
 
 def total_defects() -> int:

@@ -134,7 +134,7 @@ async def show_stats() -> None:
 
 async def scenario_review(repo: str, pr: int) -> int:
     banner(f"Scenario: pull request opened — {repo} #{pr}")
-    print(f"  {DIM}Expected path: orchestrator → pr_review → risk_analyzer → [risk_alert?] → complete{RESET}\n")
+    print(f"  {DIM}Expected path: orchestrator → pr_review → backlog_risk → [risk_alert?] → complete{RESET}\n")
     await enqueue_event("pr_opened", {"repo": repo, "pr_number": pr, "author": "jordan-dev"})
     return 1
 

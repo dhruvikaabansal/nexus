@@ -1,12 +1,18 @@
 # Nexus
 
-> A multi-agent system that reviews pull requests, scores sprint delivery risk, writes standups, and keeps documentation current — built as a LangGraph state machine on a crash-recoverable Redis queue.
+> An AI code reviewer built to be reliable: jobs survive a crash, no review is posted twice, and its accuracy is measured on pull requests with known bugs.
 
 [![CI](https://github.com/dhruvikaabansal/nexus/actions/workflows/ci.yml/badge.svg)](https://github.com/dhruvikaabansal/nexus/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://python.org)
 [![LangGraph](https://img.shields.io/badge/LangGraph-0.2-green)](https://github.com/langchain-ai/langgraph)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688)](https://fastapi.tiangolo.com)
 [![License](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
+
+There are better review products, such as CodeRabbit and Greptile. Nexus is not
+trying to beat them. It is a small, complete answer to a different question:
+what does it take to put a language model in a pipeline you can trust? That
+means a queue with retries, side effects that happen once, code that decides
+what must not be left to a model, and tests for the model itself.
 
 ---
 
@@ -25,9 +31,9 @@ docker compose up --build
 
 Open **http://localhost:8000/dashboard** and press *Simulate PR opened*.
 
-You will watch four agents pick up the job, call GitHub tools, reason about a
-pull request that introduces a SQL injection, post a review, and escalate to a
-Slack alert once sprint risk crosses the threshold.
+You will watch it pick up the job, scan and review a pull request that
+introduces a SQL injection, post the review, and send a Slack alert because
+other pull requests have been waiting too long.
 
 Prefer the terminal?
 
@@ -41,13 +47,17 @@ python demo.py --scenario all
 
 Nexus watches a repository and reacts to what happens in it.
 
-| Trigger | Agent | Output |
+| Trigger | Step | Output |
 |---|---|---|
-| PR opened | **PR Reviewer** | Reads the diff, surrounding files and project conventions, and writes a review that is posted to GitHub and summarised in Slack |
-| After every review | **Risk Analyzer** | Scores sprint delivery risk 1–10 from the PR backlog and commit velocity |
-| Risk ≥ 7 | **Risk Alert** | Pages the team in Slack with specific blockers and recommended actions |
+| PR opened | **PR Reviewer** | Weighs the diff, the project's written conventions and a Semgrep scan, opens more files when needed, and writes a review that is posted to GitHub and summarised in Slack |
+| After every review | **Backlog Risk** | Calculates a score of 1–10 from how long pull requests have waited for a review. No model involved |
+| Score ≥ 7 | **Risk Alert** | Tells the team in Slack which points made up the score, with a short suggestion from the model |
 | PR merged | **Doc Generator** | Writes a changelog entry and the documentation delta |
 | Daily, 09:00 | **Standup Writer** | Summarises what shipped, what's in flight, and what's blocked |
+
+Only the PR Reviewer is an agent: it decides which other files it needs to read.
+The rest gather fixed data in code and call the model once to write. An earlier
+version ran all of them as agents, and three had nothing to decide.
 
 The schedule is owned by the watchdog rather than an external cron: it checks
 the clock each cycle and enqueues one standup per repo per day, with the
@@ -91,7 +101,7 @@ orchestrator ──[unknown event]───────────────�
   ├──[pr_opened]──▶ pr_review ──[failed]─────────────────┤
   │                     │                                │
   │                 [ok] ▼                               │
-  │                 risk_analyzer                        │
+  │                 backlog_risk                        │
   │                     │                                │
   │          ┌──────────┴──────────┐                     │
   │     [score ≥ 7]           [score < 7]                │
@@ -106,8 +116,8 @@ orchestrator ──[unknown event]───────────────�
                                  complete ─────────────▶ END
 ```
 
-The branch after `risk_analyzer` is the point of the design: **one agent's
-output decides whether another node runs.** That decision lives on a graph
+The branch after `backlog_risk` is the point of the design: **one step's
+result decides whether another runs.** That decision lives on a graph
 edge, not inside a prompt — so the threshold at which Nexus interrupts a human
 is deterministic, greppable, and unit-tested rather than something the model
 may or may not choose to do.
@@ -118,14 +128,16 @@ may or may not choose to do.
 
 | Layer | Choice | Why |
 |---|---|---|
-| Orchestration | LangGraph | Conditional routing between agents as a real state machine |
-| Agents | LangChain tool-calling agents | Native multi-argument tool calls (see the note below) |
+| Orchestration | LangGraph | Conditional routing between steps as a real state machine |
+| Agent | LangChain tool-calling agent | Native multi-argument tool calls (see the note below) |
 | LLM | Groq — `openai/gpt-oss-120b` | Fast enough that a full review finishes inside a webhook's patience, and free to run |
 | Structured output | Pydantic + `with_structured_output` | Risk scores are validated integers, not parsed prose |
+| Static analysis | Semgrep | Finds the same patterns every time, so the model can spend its effort on judging them |
+| AI clients | MCP server | Ask for a review from Claude Desktop, Cursor or any other MCP client |
 | Queue | Redis `BRPOPLPUSH` | At-least-once delivery with crash recovery |
 | API | FastAPI | Async webhook receiver with HMAC verification |
 | Observability | Custom event bus + LangSmith | Live dashboard for humans, full traces for debugging |
-| Tests | pytest + fakeredis | 178 tests, no service containers required |
+| Tests | pytest + fakeredis | 236 tests, no service containers required |
 
 ---
 
@@ -195,6 +207,26 @@ turning prose into a validated score runs on the smaller `GROQ_FAST_MODEL`.
 Every review reads the README for conventions. `get_repo_file` is cache-aside in
 Redis with a five-minute TTL, and carries on without the cache if Redis is down.
 
+**The backlog score is arithmetic, and says what it measures.**
+A model used to read the open pull requests and pick a "sprint risk". The same
+backlog could get a different number each time, and open pull requests cannot
+tell you whether a sprint will land. The score now adds up fixed points for
+reviews that are waiting, the alert lists them, and it is named after what it
+measures. It still knows nothing about deadlines or scope.
+
+**The code collects the evidence, the model judges it.**
+Fetching the description, diff and README used to be the model's first tool
+calls. On a real pull request it skipped the README and then quoted it anyway.
+Steps every review needs are now plain code, and the agent keeps one tool:
+opening another file. That also cuts a review from about five model calls to one
+or two.
+
+**Semgrep first, then the model.**
+A scanner is consistent and cannot tell what matters. A model can tell, and is
+not consistent. The rules in `rules/` supply candidates from the changed lines,
+and the reviewer is told to drop the ones that are not real. If the scan cannot
+run, the prompt says so, because "not checked" must never read as "clean".
+
 **GitHub calls are offloaded to a thread.**
 PyGithub is synchronous and socket-blocking. Called directly from an async
 agent it stalls the event loop — the API stops answering health checks while a
@@ -232,7 +264,7 @@ cp .env.example .env
 | `DEMO_MODE` | — | `true` for fixtures, `false` for live |
 | `GITHUB_TOKEN` | live only | PAT with `repo` scope |
 | `GITHUB_WEBHOOK_SECRET` | for webhooks | `openssl rand -hex 32` |
-| `NEXUS_API_KEY` | live only | Sent as `X-API-Key` to `/trigger/*` and `/api/demo/*`. Without it they are disabled in live mode |
+| `NEXUS_API_KEY` | live or deployed | Signs you in to the dashboard. Programs send it as `X-API-Key`. Without it everything but the webhook is disabled in live mode |
 | `SLACK_BOT_TOKEN` | optional | Bot token with `chat:write`. Without it, messages appear on the dashboard but are not delivered |
 | `SLACK_CHANNEL_ID` | with Slack | Target channel |
 | `LANGCHAIN_API_KEY` | optional | Enables LangSmith traces |
@@ -270,6 +302,44 @@ project `nexus`.
 
 ---
 
+## Use it from an AI app (MCP)
+
+`mcp_server.py` makes Nexus a tool that Claude Desktop, Cursor or any other
+[MCP](https://modelcontextprotocol.io) client can call. With the stack running,
+add this to the client's MCP settings, with your own path:
+
+```json
+{
+  "mcpServers": {
+    "nexus": {
+      "command": "docker",
+      "args": ["compose", "-f", "/path/to/nexus/docker-compose.yml",
+               "exec", "-T", "nexus-api", "/opt/tools/bin/python", "mcp_server.py"]
+    }
+  }
+}
+```
+
+| Tool | What it does |
+|---|---|
+| `review_pull_request` | Queues a review, waits, and returns it. Also posts it to GitHub and Slack |
+| `get_review` | Status and text of an earlier review |
+| `scan_python_code` | Runs the Semgrep rules on code you paste. No model, so it is free |
+| `nexus_status` | Health and queue depths |
+
+It is a thin layer over the HTTP API, so these reviews go through the same
+queue, retries and once-only delivery as the ones GitHub asks for.
+
+---
+
+## Deploying it
+
+`docker-compose.prod.yml` adds HTTPS, a login, and locked-down containers.
+[`deploy/README.md`](deploy/README.md) goes from an empty server to a running
+site.
+
+---
+
 ## API
 
 | Method | Endpoint | Description |
@@ -281,6 +351,9 @@ project `nexus`.
 | `POST` | `/trigger/standup?repo=` | Run the standup now |
 | `GET` | `/api/state` | Events, queues, and outbox as JSON |
 | `GET` | `/api/stream` | Server-sent event stream |
+| `GET` | `/api/jobs/{job_id}` | Status of one job, and its review |
+| `POST` | `/api/scan` | Run the Semgrep rules on a piece of code |
+| `POST` | `/api/login` | Trade the key for a dashboard session |
 | `GET` | `/api/graph` | Mermaid source for the compiled graph |
 | `POST` | `/api/demo/trigger` | Fire a pipeline run from the dashboard |
 | `POST` | `/api/demo/reset` | Clear the event log and outbox |
@@ -306,26 +379,31 @@ so it is enforced rather than aspirational.
 
 ## Does it actually find bugs?
 
-Running is not the same as working. `evals/` holds ten pull requests — eight
-with deliberately planted defects across security, correctness, and
-performance, and two clean ones — and scores what the reviewer catches.
+Running is not the same as working. `evals/` holds 18 pull requests: ten basic
+ones and eight harder ones. Between them they have 18 planted defects across
+security, correctness, performance and project conventions, and four of the
+pull requests are clean.
 
 ```bash
-docker compose run --rm tools python -m evals.run_eval
+docker compose run --rm tools python -m evals.run_eval --set hard   # or basic, or all
 ```
 
-```
-  Recall   8/8 defects found (100%)
-  Noise    0/2 clean PRs wrongly flagged as critical
+| Set | Reviewer | Model | Defects found | Clean PRs flagged as critical | Model calls |
+|---|---|---|---|---|---|
+| Hard | Before the scan, model fetches its own evidence | `qwen/qwen3.8-27b` | 10/10 | 1/2 | 59 |
+| Hard | Now | `qwen/qwen3.8-27b` | 10/10 | 1/2 | 33 |
+| Basic | Before | `openai/gpt-oss-120b` | 8/8 | 0/2 | not counted |
 
-  By evidence
-    visible in diff        7/7
-    needs project context  1/1
-```
+One run each, so these are a smoke test and not proof: a model's answers vary.
+Adding Semgrep and fetching the evidence in code did not raise the score, since
+the older version already found every defect here. It did take 44% fewer model
+calls. The false alarm is the same one both times: a job that commits after
+every batch, which the pull request says is on purpose.
 
-One run on `openai/gpt-oss-120b`. Ten small cases is a smoke test, not proof
-that every bug will be caught, and a model's answers vary between runs. The
-first run flagged both clean PRs. One cause was in the cases: they left out
+The rules alone match 11 of the 18 defects, and also match harmless code in two
+of the four clean pull requests. That is why the model judges every match.
+
+The first run of the basic set flagged both clean PRs. One cause was in the cases: they left out
 their imports, and the reviewer was right to say so. The other was in the
 scorer, which read "no security issues" as an alarm. Both are fixed, and only
 the two clean PRs were run again.
@@ -359,7 +437,7 @@ Everything runs in a container, so nothing needs installing on your machine —
 and the Python version you happen to have doesn't matter.
 
 ```bash
-docker compose run --rm tools pytest              # 178 tests
+docker compose run --rm tools pytest              # 236 tests
 docker compose run --rm tools python doctor.py    # check every credential
 docker compose run --rm tools ruff check .        # lint
 docker compose run --rm tools pytest --cov=.      # with coverage
@@ -380,9 +458,13 @@ nexus/
 ├── main.py                   FastAPI app and lifecycle
 ├── config.py                 Pydantic settings
 ├── demo.py                   One-command demo runner
+├── mcp_server.py             Nexus as a tool for AI apps
+├── docker-compose.prod.yml   The stack for a public server
 │
 ├── api/
 │   ├── webhooks.py           GitHub receiver + HMAC verification
+│   ├── auth.py               API key and dashboard sessions
+│   ├── jobs.py               Job status and code scan
 │   ├── dashboard.py          Dashboard API and SSE stream
 │   └── static/dashboard.html Live agent console
 │
@@ -394,12 +476,13 @@ nexus/
 │   ├── llm.py                Model factory + agent scaffolding
 │   ├── schemas.py            Structured outputs
 │   ├── pr_reviewer.py
-│   ├── risk_analyzer.py
+│   ├── backlog_risk.py       The score, and advice for the alert
 │   ├── standup_writer.py
 │   └── doc_generator.py
 │
 ├── tools/
 │   ├── github_tools.py       Async, thread-offloaded GitHub tools
+│   ├── scanner.py            Runs Semgrep on the changed files
 │   ├── slack_tools.py
 │   └── fixtures.py           Demo repository snapshot
 │
@@ -408,9 +491,12 @@ nexus/
 │   ├── consumer.py           Worker loop
 │   └── watchdog.py           Recovery + delayed retry promotion
 │
+├── rules/python.yml          Semgrep rules
+├── evals/                    Pull requests with known bugs, and the scorer
+├── deploy/                   Server guide and Caddy config
 ├── memory/redis_store.py     Agent long-term memory
 ├── utils/events.py           Event bus feeding the dashboard
-└── tests/                    178 tests
+└── tests/                    236 tests
 ```
 
 ---

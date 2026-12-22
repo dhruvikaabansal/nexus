@@ -12,11 +12,11 @@ from __future__ import annotations
 import pytest
 
 from agents.schemas import (
+    BacklogRisk,
     Finding,
     ReviewAssessment,
-    SprintRiskAssessment,
+    render_backlog_risk,
     render_review,
-    render_sprint_risk,
 )
 
 
@@ -56,18 +56,15 @@ class TestSchemas:
         assert "No issues found" in rendered
         assert "Safe to merge" in rendered
 
-    def test_sprint_risk_renders_blockers_and_actions(self):
-        rendered = render_sprint_risk(
-            SprintRiskAssessment(
-                risk_score=8,
-                summary="Review backlog is stalling delivery.",
-                blockers=["PR #477 open 91h with no review"],
-                recommendations=["Assign a second reviewer"],
-            )
+    def test_backlog_alert_explains_itself(self):
+        text = render_backlog_risk(
+            BacklogRisk(risk_score=8, reasons=["+2 PR #477 is waiting"], advice="Review #477")
         )
-        assert "8/10" in rendered
-        assert "PR #477" in rendered
-        assert "Assign a second reviewer" in rendered
+        assert "+2 PR #477 is waiting" in text and "Review #477" in text
+
+    def test_backlog_alert_works_without_advice(self):
+        text = render_backlog_risk(BacklogRisk(risk_score=8, reasons=["+2 waiting"]))
+        assert "next steps" not in text
 
 
 @pytest.mark.asyncio
@@ -105,7 +102,7 @@ class TestRiskScoring:
         said 7, the threshold is 7, and the team was never alerted.
         """
         import agents.llm as llm
-        import agents.risk_analyzer as risk
+        import agents.pr_reviewer as reviewer
 
         attempts = []
 
@@ -121,7 +118,7 @@ class TestRiskScoring:
         monkeypatch.setattr(llm, "get_llm", lambda *_: FakeLLM())
 
         with pytest.raises(RuntimeError, match="429"):
-            await risk.extract_assessment("Sprint risk is 7/10")
+            await reviewer.assess_review("Risk is 7/10")
         assert len(attempts) == 2
 
 

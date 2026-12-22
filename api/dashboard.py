@@ -3,7 +3,7 @@ Live dashboard API.
 
 Serves a single self-contained HTML page plus the endpoints it polls. The page
 shows the event stream, queue depths, graph path taken, and every message
-Nexus sent — so you can watch four agents reason in real time instead of
+Nexus sent — so you can watch a run in real time instead of
 reading log lines.
 """
 
@@ -35,7 +35,7 @@ async def dashboard() -> HTMLResponse:
     return HTMLResponse(DASHBOARD_HTML.read_text(encoding="utf-8"))
 
 
-@router.get("/api/state", tags=["Dashboard"])
+@router.get("/api/state", tags=["Dashboard"], dependencies=[Depends(require_api_key)])
 async def api_state(limit: int = 200):
     """Everything the dashboard needs in one round trip."""
     return {
@@ -49,7 +49,7 @@ async def api_state(limit: int = 200):
     }
 
 
-@router.get("/api/stream", include_in_schema=False)
+@router.get("/api/stream", include_in_schema=False, dependencies=[Depends(require_api_key)])
 async def api_stream():
     """
     Server-sent events.

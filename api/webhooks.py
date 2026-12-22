@@ -60,9 +60,9 @@ async def github_webhook(request: Request):
     body = await request.body()
     signature = request.headers.get("X-Hub-Signature-256", "")
 
-    # In demo mode the signature check is bypassed so the demo script can post
-    # events without a shared secret. Never enable DEMO_MODE in production.
-    if not settings.demo_mode and not verify_github_signature(body, signature):
+    # On a laptop in demo mode the signature check is skipped, so the demo
+    # script can post events without a shared secret. A deployment always checks.
+    if not settings.open_access and not verify_github_signature(body, signature):
         client_host = request.client.host if request.client else "unknown"
         logger.warning("webhook_signature_invalid", ip=client_host)
         raise HTTPException(

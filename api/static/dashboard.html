@@ -27,6 +27,10 @@
   #now strong { font-weight: 600; }
   #now .step { color: #555; font-family: ui-monospace, Consolas, monospace; font-size: 13.5px; }
 
+  #login { border: 1px solid #d0d0d0; background: #fff; padding: 12px 14px; margin-bottom: 18px; }
+  #login input { font: inherit; padding: 5px 8px; margin: 0 6px; width: 260px; }
+  #loginError { color: #b00020; }
+
   .grid { display: flex; gap: 18px; align-items: flex-start; margin-bottom: 22px; }
   table.t { border-collapse: collapse; background: #fff; }
   table.t th, table.t td { border: 1px solid #d0d0d0; padding: 6px 14px; text-align: left; }
@@ -71,13 +75,19 @@
   </div>
 </header>
 
+<form id="login" hidden>
+  <label for="key">This Nexus is private. API key</label>
+  <input id="key" type="password" autocomplete="current-password" required>
+  <button>Sign in</button> <span id="loginError" role="alert"></span>
+</form>
+
 <div id="now"><span class="idle">Idle</span></div>
 
 <div class="grid">
   <div>
-    <h2>Agents</h2>
+    <h2>Steps</h2>
     <table class="t" id="agents">
-      <tr><th>Agent</th><th>Status</th><th>Tool calls</th></tr>
+      <tr><th>Step</th><th>Status</th><th>Tool calls</th></tr>
     </table>
   </div>
   <div>
@@ -111,7 +121,7 @@ const $ = id => document.getElementById(id);
 const AGENTS = [
   ["orchestrator",  "Orchestrator"],
   ["pr_review",     "PR Reviewer"],
-  ["risk_analyzer", "Risk Analyzer"],
+  ["backlog_risk", "Backlog Risk"],
   ["risk_alert",    "Risk Alert"],
   ["doc_generator", "Doc Generator"],
   ["standup",       "Standup Writer"],
@@ -119,7 +129,7 @@ const AGENTS = [
 
 // tool.call events carry the agent's name, node events carry the node's.
 const AGENT_TO_NODE = {
-  pr_reviewer: "pr_review", risk_analyzer: "risk_analyzer",
+  pr_reviewer: "pr_review", backlog_risk: "backlog_risk",
   standup_writer: "standup", doc_generator: "doc_generator",
 };
 
@@ -134,7 +144,7 @@ function resetAgents() {
 
 function drawAgents() {
   $("agents").innerHTML =
-    "<tr><th>Agent</th><th>Status</th><th>Tool calls</th></tr>" +
+    "<tr><th>Step</th><th>Status</th><th>Tool calls</th></tr>" +
     AGENTS.map(([key, label]) => {
       const s = status[key] || "idle";
       const shown = { idle: "—", running: "running", done: "done", failed: "failed" }[s];
@@ -171,7 +181,7 @@ function line(e) {
     case "tool.call":        return ["", `    tool ${e.tool}`];
     case "tool.result":      return [e.error ? "err" : "dim",
                                      `    -> ${(e.preview || "").split("\n")[0].slice(0, 90)}`];
-    case "agent.output":     return ["", `agent ${e.agent} finished, ${e.tool_calls} tool calls`];
+    case "agent.output":     return ["", `${e.agent} finished`];
     case "outbox.message":   return ["", `sent to ${e.channel}: ${e.title}`];
     default:                 return ["dim", e.kind];
   }
@@ -220,7 +230,10 @@ function renderOutbox(items) {
 
 async function refresh() {
   try {
-    const s = await (await fetch("/api/state?limit=1")).json();
+    const res = await fetch("/api/state?limit=1");
+    if (res.status === 401) return askForKey();
+    const s = await res.json();
+    if (!src) connect();
     $("qMain").textContent  = s.queues.main;
     $("qProc").textContent  = s.queues.processing;
     $("qDelay").textContent = s.queues.delayed;
@@ -232,26 +245,34 @@ async function refresh() {
   }
 }
 
+// Opened by refresh() once the server lets us in, and again after a dropped
+// connection.
+let src = null;
 function connect() {
-  const src = new EventSource("/api/stream");
+  src = new EventSource("/api/stream");
   src.onmessage = ev => { try { render(JSON.parse(ev.data)); } catch {} };
-  src.onerror = () => { src.close(); setTimeout(connect, 3000); };
+  src.onerror = () => { src.close(); setTimeout(() => { src = null; }, 3000); };
 }
 
-// Asks for the API key only when the server says it needs one, and keeps it for
-// this browser tab.
-async function post(url) {
-  const send = () => fetch(url, {
-    method: "POST",
-    headers: { "X-API-Key": sessionStorage.getItem("nexusKey") || "" },
+function askForKey() {
+  $("mode").textContent = "sign in to see activity";
+  $("login").hidden = false;
+}
+
+// The key is traded for a cookie that scripts cannot read, and is not kept.
+$("login").onsubmit = async ev => {
+  ev.preventDefault();
+  const res = await fetch("/api/login", {
+    method: "POST", headers: { "X-API-Key": $("key").value },
   });
-  let res = await send();
-  if (res.status === 401) {
-    const key = prompt("This Nexus needs its API key (NEXUS_API_KEY):");
-    if (!key) return res;
-    sessionStorage.setItem("nexusKey", key);
-    res = await send();
-  }
+  $("key").value = "";
+  $("loginError").textContent = res.ok ? "" : "That key was not accepted.";
+  if (res.ok) { $("login").hidden = true; refresh(); }
+};
+
+async function post(url) {
+  const res = await fetch(url, { method: "POST" });
+  if (res.status === 401) askForKey();
   return res;
 }
 
@@ -272,7 +293,6 @@ $("bReset").onclick   = async () => {
 };
 
 resetAgents();
-connect();
 refresh();
 setInterval(refresh, 2000);
 </script>

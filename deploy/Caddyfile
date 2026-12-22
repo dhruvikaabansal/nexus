@@ -1,0 +1,20 @@
+{$SITE_ADDRESS} {
+	encode gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+		-Server
+	}
+
+	request_body {
+		max_size 5MB
+	}
+
+	# The live event stream must be passed on as it comes, not collected first.
+	reverse_proxy nexus-api:8000 {
+		flush_interval -1
+	}
+}

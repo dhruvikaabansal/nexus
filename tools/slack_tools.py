@@ -135,22 +135,22 @@ async def post_standup_to_slack(repo: str, standup: str) -> str:
 
 @tool
 async def post_risk_alert_to_slack(repo: str, risk_score: int, details: str) -> str:
-    """Raise a sprint risk alert in Slack.
+    """Raise a review backlog alert in Slack.
 
     Only call this when the risk score is 7 or higher. Below that the team
     does not need to be interrupted.
 
     Args:
         repo: Repository in "owner/name" form.
-        risk_score: The sprint risk score, 1-10.
-        details: Why the sprint is at risk and what should be done.
+        risk_score: The backlog risk score, 1-10.
+        details: Why the score is what it is and what should be done.
     """
     emoji = "🚨" if risk_score >= 9 else "⚠️"
     message = (
-        f"{emoji} *Sprint Risk Alert — `{repo}`*\n"
+        f"{emoji} *Review Backlog Alert — `{repo}`*\n"
         f"Risk Score: *{risk_score}/10*\n{DIVIDER}\n{details}"
     )
-    ok = await send_slack_message(message, title=f"Sprint risk alert — {risk_score}/10")
+    ok = await send_slack_message(message, title=f"Review backlog alert — {risk_score}/10")
     return "Risk alert posted." if ok else "Failed to post alert."
 
 

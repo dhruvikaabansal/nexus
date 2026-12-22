@@ -75,7 +75,7 @@ async def release_claim(key: str) -> None:
 class AgentMemory:
     """
     Long-term memory for agents — persists context across sessions.
-    Agents can recall past PR reviews, developer patterns, sprint history.
+    Agents can recall past PR reviews, developer patterns.
     """
 
     def __init__(self, namespace: str):

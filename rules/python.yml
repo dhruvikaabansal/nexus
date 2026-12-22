@@ -1,0 +1,169 @@
+# Rules for the scan that runs before the reviewer. They are deliberately
+# broad: the reviewer reads each match and drops the ones that do not matter.
+rules:
+  - id: sql-built-from-strings
+    languages: [python]
+    severity: ERROR
+    message: SQL is assembled from strings. Values from outside can change the query.
+    patterns:
+      - pattern-either:
+          - pattern: $DB.execute(f"...{$VALUE}...", ...)
+          - pattern: $DB.execute($A + $B, ...)
+          - pattern: $DB.execute("..." % $VALUE, ...)
+          - pattern: $DB.execute("...".format(...), ...)
+          - pattern: |
+              $QUERY = $A + $B
+              ...
+              $DB.execute($QUERY, ...)
+          - pattern: |
+              $QUERY = f"...{$VALUE}..."
+              ...
+              $DB.execute($QUERY, ...)
+      - pattern-not: $DB.execute("...", ...)
+
+  - id: secret-in-source
+    languages: [python]
+    severity: ERROR
+    message: A value that looks like a secret is written in the source code.
+    pattern-either:
+      - patterns:
+          - pattern: $NAME = "$VALUE"
+          - metavariable-regex:
+              metavariable: $NAME
+              regex: (?i).*(secret|token|passw|api_?key|signing_?key|private_?key).*
+          - metavariable-regex:
+              metavariable: $VALUE
+              regex: ^\S{12,}$
+      - patterns:
+          - pattern-either:
+              - pattern: os.environ.get("$NAME", "$VALUE")
+              - pattern: os.getenv("$NAME", "$VALUE")
+          - metavariable-regex:
+              metavariable: $NAME
+              regex: (?i).*(secret|token|passw|key).*
+          - metavariable-regex:
+              metavariable: $VALUE
+              regex: ^\S{8,}$
+
+  - id: query-in-loop
+    languages: [python]
+    severity: WARNING
+    message: A database call runs once per loop iteration. Check whether one query could do it.
+    patterns:
+      - pattern: $DB.execute(...)
+      - pattern-either:
+          - pattern-inside: |
+              for $ITEM in $ITEMS:
+                  ...
+          - pattern-inside: "[... for $ITEM in $ITEMS]"
+
+  - id: write-route-without-auth
+    languages: [python]
+    severity: ERROR
+    message: This route changes data and has no Depends(...) that could check who is calling.
+    patterns:
+      - pattern-either:
+          - pattern: |
+              @$ROUTER.post(...)
+              def $F(...): ...
+          - pattern: |
+              @$ROUTER.put(...)
+              def $F(...): ...
+          - pattern: |
+              @$ROUTER.patch(...)
+              def $F(...): ...
+          - pattern: |
+              @$ROUTER.delete(...)
+              def $F(...): ...
+      - pattern-not: |
+          def $F(..., $P=Depends(...), ...): ...
+      - pattern-not: |
+          def $F(..., $P: $T=Depends(...), ...): ...
+      - pattern-not: |
+          @$ROUTER.$METHOD(..., dependencies=[...], ...)
+          def $F(...): ...
+
+  - id: exception-swallowed
+    languages: [python]
+    severity: WARNING
+    message: The exception is caught and dropped, so a failure here is invisible.
+    pattern-either:
+      - pattern: |
+          try:
+              ...
+          except:
+              pass
+      - pattern: |
+          try:
+              ...
+          except $ERROR:
+              pass
+
+  - id: signature-compared-with-equals
+    languages: [python]
+    severity: WARNING
+    message: An HMAC is compared with ==, which leaks timing. Use hmac.compare_digest.
+    patterns:
+      - pattern-either:
+          - pattern: $EXPECTED == $OTHER
+          - pattern: $OTHER == $EXPECTED
+          - pattern: $EXPECTED != $OTHER
+          - pattern: $OTHER != $EXPECTED
+      - pattern-inside: |
+          $EXPECTED = hmac.new(...).$DIGEST()
+          ...
+
+  - id: sensitive-value-logged
+    languages: [python]
+    severity: WARNING
+    message: A value that may be sensitive is written to the log.
+    patterns:
+      - pattern-either:
+          - pattern: $LOG.$LEVEL(..., $VALUE, ...)
+          - pattern: $LOG.$LEVEL(..., $KEY=$VALUE, ...)
+          - pattern: $LOG.$LEVEL(f"...{$VALUE}...", ...)
+      - metavariable-regex:
+          metavariable: $LEVEL
+          regex: ^(debug|info|warning|error|exception|critical)$
+      - metavariable-regex:
+          metavariable: $VALUE
+          regex: (?i).*(secret|token|passw|signature|authorization|headers|api_?key).*
+
+  - id: blocking-call-in-async
+    languages: [python]
+    severity: WARNING
+    message: This call blocks the event loop, so every other request waits for it.
+    patterns:
+      - pattern-either:
+          - pattern: time.sleep(...)
+          - pattern: requests.$METHOD(...)
+      - pattern-inside: |
+          async def $F(...):
+              ...
+
+  - id: runs-untrusted-input
+    languages: [python]
+    severity: ERROR
+    message: This call can run code that is hidden in its input.
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: exec(...)
+      - pattern: pickle.loads(...)
+      - pattern: yaml.load($DATA)
+      - pattern: subprocess.$F(..., shell=True, ...)
+
+  - id: tls-check-disabled
+    languages: [python]
+    severity: ERROR
+    message: Certificate checks are off, so the other side is not verified.
+    pattern: $CLIENT.$METHOD(..., verify=False, ...)
+
+  - id: mutable-default-argument
+    languages: [python]
+    severity: WARNING
+    message: The default is created once and shared by every call.
+    pattern-either:
+      - pattern: |
+          def $F(..., $ARG=[], ...): ...
+      - pattern: |
+          def $F(..., $ARG={}, ...): ...

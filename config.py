@@ -104,6 +104,13 @@ class Settings(BaseSettings):
     # How long a file read from GitHub may be reused. Every review re-reads the
     # README for conventions; five minutes of staleness is an acceptable price.
     file_cache_ttl_seconds: int = 300
+
+    # ── Semgrep ───────────────────────────────────────────────────────────
+    # Lives in its own virtual environment, see requirements-tools.txt. If it
+    # is missing the review still runs and says nothing was scanned.
+    semgrep_path: str = "/opt/tools/bin/semgrep"
+    semgrep_timeout_seconds: int = 60
+    max_scanned_files: int = 25
     watchdog_interval_seconds: int = 60
     processing_timeout_seconds: int = 300
     retry_base_delay_seconds: int = 60
@@ -122,6 +129,18 @@ class Settings(BaseSettings):
     QUEUE_DEAD_LETTER: str = "nexus:queue:dead_letter"
     EVENT_STREAM: str = "nexus:events"
     OUTBOX: str = "nexus:outbox"
+
+    @property
+    def open_access(self) -> bool:
+        """
+        May the dashboard and the demo buttons be used without a key?
+
+        Only on a laptop: demo mode, no key set, and not a production
+        deployment. On a public server demo mode still spends our LLM quota.
+        """
+        return (
+            self.demo_mode and not self.nexus_api_key and self.app_env != "production"
+        )
 
     @property
     def slack_enabled(self) -> bool:
@@ -150,6 +169,11 @@ class Settings(BaseSettings):
             missing.append("GROQ_API_KEY")
         if not self.demo_mode and not self.github_token:
             missing.append("GITHUB_TOKEN")
+        if self.app_env == "production":
+            if not self.nexus_api_key:
+                missing.append("NEXUS_API_KEY")
+            if not self.github_webhook_secret:
+                missing.append("GITHUB_WEBHOOK_SECRET")
         return missing
 
     def mode_description(self) -> str:

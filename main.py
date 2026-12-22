@@ -13,7 +13,6 @@ import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 
 from config import get_settings
@@ -82,26 +81,23 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Nexus",
     description=(
-        "Autonomous Engineering Intelligence Platform — a multi-agent system "
-        "that reviews pull requests, scores sprint risk, writes standups, and "
+        "A code review agent on a crash-recoverable queue. It reviews pull "
+        "requests, warns when reviews pile up, writes standups, and "
         "keeps documentation current."
     ),
     version="1.1.0",
     lifespan=lifespan,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
+from api.auth import router as auth_router  # noqa: E402
 from api.dashboard import router as dashboard_router  # noqa: E402
+from api.jobs import router as jobs_router  # noqa: E402
 from api.webhooks import router as webhook_router  # noqa: E402
 
 app.include_router(webhook_router, tags=["Webhooks"])
 app.include_router(dashboard_router)
+app.include_router(auth_router)
+app.include_router(jobs_router)
 
 
 @app.get("/health", tags=["Health"])

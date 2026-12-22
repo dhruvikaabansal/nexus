@@ -47,24 +47,12 @@ class ReviewAssessment(BaseModel):
     )
 
 
-class SprintRiskAssessment(BaseModel):
-    """Structured verdict from the sprint risk analyzer."""
+class BacklogRisk(BaseModel):
+    """The calculated backlog score, why it is what it is, and advice."""
 
-    risk_score: int = Field(
-        ge=1,
-        le=10,
-        description=(
-            "Sprint delivery risk. 1-3 healthy, 4-6 worth watching, "
-            "7-9 the team needs to act, 10 the sprint is in danger."
-        ),
-    )
-    summary: str = Field(description="Two or three sentences explaining the score.")
-    blockers: list[str] = Field(
-        default_factory=list, description="Specific things blocking delivery."
-    )
-    recommendations: list[str] = Field(
-        default_factory=list, description="Concrete actions the team should take."
-    )
+    risk_score: int = Field(ge=1, le=10)
+    reasons: list[str] = Field(default_factory=list)
+    advice: str = ""
 
 
 def render_review(assessment: ReviewAssessment) -> str:
@@ -101,18 +89,9 @@ def render_slack_summary(assessment: ReviewAssessment) -> str:
     return "\n".join(lines)
 
 
-def render_sprint_risk(assessment: SprintRiskAssessment) -> str:
-    """Render a SprintRiskAssessment as a Slack-friendly message body."""
-    lines = [f"*Risk score:* {assessment.risk_score}/10", "", assessment.summary]
-
-    if assessment.blockers:
-        lines.append("")
-        lines.append("*Blockers*")
-        lines.extend(f"• {b}" for b in assessment.blockers)
-
-    if assessment.recommendations:
-        lines.append("")
-        lines.append("*Recommended actions*")
-        lines.extend(f"• {r}" for r in assessment.recommendations)
-
+def render_backlog_risk(risk: BacklogRisk) -> str:
+    """The body of the Slack alert."""
+    lines = ["*Why this score* (it starts at 1)", *(f"• {r}" for r in risk.reasons)]
+    if risk.advice:
+        lines += ["", "*Suggested next steps*", risk.advice]
     return "\n".join(lines)

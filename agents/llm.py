@@ -1,10 +1,12 @@
 """
-LLM factory + agent scaffolding shared by all four agents.
+LLM factory and scaffolding shared by the reviewer and the writing steps.
 
 Two things live here that used to be copy-pasted into every agent file:
 
   1. get_llm()          — one place that knows which model we run.
-  2. build_agent()      — constructs a *tool-calling* agent.
+  2. build_agent()      — constructs a *tool-calling* agent. Only the PR
+                          reviewer is one: it decides which files to open.
+  3. write()            — one model call, for steps that need no decisions.
 
 Why tool-calling and not ReAct?
 -------------------------------
@@ -18,7 +20,7 @@ longer has to be coaxed into emitting a fragile text format.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Sequence
 from typing import Any, TypeVar
 
 from langchain.agents import AgentExecutor, create_tool_calling_agent
@@ -91,6 +93,29 @@ async def extract(schema: type[Schema], prompt: str) -> Schema:
             if attempt == 2:
                 raise
     raise AssertionError("unreachable")
+
+
+async def fetch(step: str, tool: str, work: Awaitable[str]) -> str:
+    """Wait for some evidence and show it on the dashboard as a tool call."""
+    await events.publish(events.TOOL_CALL, agent=step, tool=tool, args="")
+    text = await work
+    await events.publish(events.TOOL_RESULT, agent=step, preview=text[:400])
+    return text
+
+
+async def write(step: str, system_prompt: str, material: str) -> str:
+    """
+    One model call that turns material the code has gathered into text.
+
+    An empty answer raises, for the same reason as in run_agent().
+    """
+    reply = await get_llm().ainvoke([("system", system_prompt), ("human", material)])
+    text = str(reply.content).strip()
+    await events.publish(events.AGENT_OUTPUT, agent=step, tool_calls=0, output=text[:4000])
+    logger.info("text_written", step=step, characters=len(text))
+    if not text:
+        raise RuntimeError(f"{step} finished without writing an answer")
+    return text
 
 
 class SequentialToolCalling:

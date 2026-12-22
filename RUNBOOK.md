@@ -6,7 +6,7 @@ By the end, Nexus will:
 
 - review every pull request you open on your repo, **automatically**, and post
   the review as a comment on GitHub
-- score sprint risk after each review and escalate when it crosses 7
+- score the review backlog after each review and alert when it reaches 7
 - write a changelog entry when a PR merges
 - post a standup once a day
 
@@ -131,7 +131,7 @@ cd C:\Users\abhil\Desktop\nexus
 docker compose run --rm tools pytest
 ```
 
-Expect `178 passed`. The tests need no Redis and no API key — they use a
+Expect `236 passed`. The tests need no Redis and no API key — they use a
 fake in-memory Redis and a scripted stand-in for the model.
 
 Also available in that container:

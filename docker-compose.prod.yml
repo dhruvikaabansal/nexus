@@ -1,0 +1,80 @@
+# The stack for a public server. Use this file on its own, not together with
+# docker-compose.yml. Steps are in deploy/README.md.
+#
+# What differs from the development file: the code comes from the image instead
+# of a mounted folder, nothing reloads, only Caddy is reachable from outside,
+# and APP_ENV=production means every page needs the key.
+
+name: nexus-prod
+
+x-nexus: &nexus
+  build:
+    context: .
+    target: runtime
+  image: nexus:prod
+  env_file: .env
+  environment:
+    APP_ENV: production
+    REDIS_URL: redis://redis:6379
+    TZ: ${TZ:-Asia/Kolkata}
+  depends_on:
+    redis:
+      condition: service_healthy
+  restart: unless-stopped
+  # The code handles text written by strangers, so it gets as little as it needs.
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging: &logging
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    # Gets and renews the HTTPS certificate for SITE_ADDRESS by itself.
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:?set SITE_ADDRESS in .env, see deploy/README.md}
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    depends_on: [nexus-api]
+    restart: unless-stopped
+    logging: *logging
+
+  redis:
+    image: redis:7-alpine
+    # No ports: only the containers in this file can reach it.
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction
+    volumes: ["redis_data:/data"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+    logging: *logging
+
+  nexus-api:
+    <<: *nexus
+    # Caddy is the only thing that can connect, so its word about the original
+    # request (https, client address) can be trusted.
+    command: >
+      uvicorn main:app --host 0.0.0.0 --port 8000
+      --proxy-headers --forwarded-allow-ips=* --timeout-graceful-shutdown 5
+
+  nexus-worker:
+    <<: *nexus
+    command: python -m workers.consumer
+    healthcheck: {disable: true}
+
+  nexus-watchdog:
+    <<: *nexus
+    command: python -m workers.watchdog
+    healthcheck: {disable: true}
+
+volumes:
+  redis_data:
+  caddy_data:

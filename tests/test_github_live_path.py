@@ -165,12 +165,13 @@ class TestFetchCommits:
 class TestFetchOpenPrs:
     def test_age_is_computed_in_hours(self, repo_factory):
         repo_factory(FakeRepo(prs=[make_pr(number=7, title="Old one", hours_ago=91.4)]))
-        out = gh._fetch_open_prs("o/r")
-        assert "PR #7" in out and "91." in out
+        [pr] = gh._fetch_open_prs("o/r")
+        assert (pr.number, pr.title, round(pr.age_hours, 1)) == (7, "Old one", 91.4)
+        assert "PR #7" in str(pr) and "91.4h" in str(pr)
 
     def test_no_open_prs(self, repo_factory):
         repo_factory(FakeRepo(prs=[]))
-        assert gh._fetch_open_prs("o/r") == "No open PRs."
+        assert gh._fetch_open_prs("o/r") == []
 
 
 # ─── Repo files ───────────────────────────────────────────────────────────────

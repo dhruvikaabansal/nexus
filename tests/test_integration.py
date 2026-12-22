@@ -178,10 +178,10 @@ class TestAgentScaffolding:
             final="Backlog is congested.",
         )
         executor = llm_module.build_agent(
-            name="risk_analyzer", system_prompt="Assess risk.", tools=[get_open_prs]
+            name="backlog_risk", system_prompt="Assess risk.", tools=[get_open_prs]
         )
 
-        await llm_module.run_agent(executor, "risk_analyzer", {"input": "go"})
+        await llm_module.run_agent(executor, "backlog_risk", {"input": "go"})
 
         kinds = [e["kind"] for e in await events.recent()]
         assert events.TOOL_CALL in kinds
@@ -352,8 +352,8 @@ class TestFullPipeline:
 
         from httpx import ASGITransport, AsyncClient
 
+        import agents.backlog_risk as risk
         import agents.pr_reviewer as reviewer
-        import agents.risk_analyzer as risk
         import graph.nexus_graph as g
         from config import get_settings
         from main import app
@@ -372,18 +372,15 @@ class TestFullPipeline:
         async def fake_risk(repo, pr_review_risk_score):
             return {
                 "risk_score": 8,
-                "risk_summary": "Backlog is stale and a dangerous PR just landed.",
                 "assessment": {
                     "risk_score": 8,
-                    "summary": "Stale backlog",
-                    "blockers": ["PR #477 open 91h"],
-                    "recommendations": ["Assign a reviewer"],
+                    "reasons": ["PR #477 open 91h"],
+                    "advice": "Assign a reviewer",
                 },
-                "previous_risk_score": 5,
             }
 
         monkeypatch.setattr(reviewer, "run_pr_review_agent", fake_review)
-        monkeypatch.setattr(risk, "run_risk_analyzer_agent", fake_risk)
+        monkeypatch.setattr(risk, "assess_backlog", fake_risk)
         g._graph = None
 
         payload = {
@@ -420,7 +417,7 @@ class TestFullPipeline:
         outbox = await events.outbox()
         channels = {m["channel"] for m in outbox}
         assert channels == {"github", "slack"}
-        assert any("Sprint Risk Alert" in m["body"] for m in outbox)
+        assert any("Review Backlog Alert" in m["body"] for m in outbox)
         assert any("SQL injection" in m["body"] for m in outbox)
 
         # Queues drained cleanly.
@@ -437,8 +434,8 @@ class TestFullPipeline:
         GitHub retries deliveries it thinks failed. Reviewing the same PR twice
         is the most visible possible bug — it posts duplicate comments.
         """
+        import agents.backlog_risk as risk
         import agents.pr_reviewer as reviewer
-        import agents.risk_analyzer as risk
         import graph.nexus_graph as g
         from workers import consumer
         from workers.producer import enqueue_event
@@ -452,13 +449,11 @@ class TestFullPipeline:
         async def fake_risk(repo, pr_review_risk_score):
             return {
                 "risk_score": 2,
-                "risk_summary": "Healthy",
                 "assessment": {},
-                "previous_risk_score": 2,
             }
 
         monkeypatch.setattr(reviewer, "run_pr_review_agent", counting_review)
-        monkeypatch.setattr(risk, "run_risk_analyzer_agent", fake_risk)
+        monkeypatch.setattr(risk, "assess_backlog", fake_risk)
         g._graph = None
 
         payload = {

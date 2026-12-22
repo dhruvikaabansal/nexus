@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from agents.risk_analyzer import ALERT_THRESHOLD
+from agents.backlog_risk import ALERT_THRESHOLD
 from graph.nexus_graph import (
     build_nexus_graph,
     route_after_pr_review,
@@ -35,7 +35,7 @@ async def _review(repo, pr_number, author):
 
 
 async def _calm(repo, pr_review_risk_score):
-    return {"risk_score": 3, "risk_summary": "Healthy.", "assessment": {}}
+    return {"risk_score": 3, "assessment": {}}
 
 
 class TestEventRouting:
@@ -65,7 +65,7 @@ class TestFailureRouting:
     def test_a_successful_review_continues_to_risk_analysis(self):
         state = new_state(event_type="pr_opened", repo="a/b")
         state["pr_risk_score"] = 4
-        assert route_after_pr_review(state) == "risk_analyzer"
+        assert route_after_pr_review(state) == "backlog_risk"
 
     def test_a_failed_review_skips_risk_analysis(self):
         """
@@ -80,7 +80,7 @@ class TestFailureRouting:
     def test_an_errored_state_never_pages_the_team(self):
         state = new_state(event_type="pr_opened", repo="a/b")
         state["error"] = "boom"
-        state["sprint_risk_score"] = 10
+        state["backlog_risk_score"] = 10
         assert route_by_risk_score(state) == "complete"
 
 
@@ -93,21 +93,21 @@ class TestRiskRouting:
     @pytest.mark.parametrize("score", [7, 8, 9, 10])
     def test_high_risk_routes_to_the_alert_node(self, score):
         state = new_state(event_type="pr_opened", repo="a/b")
-        state["sprint_risk_score"] = score
+        state["backlog_risk_score"] = score
         assert route_by_risk_score(state) == "risk_alert"
 
     @pytest.mark.parametrize("score", [1, 3, 5, 6])
     def test_acceptable_risk_skips_the_alert(self, score):
         state = new_state(event_type="pr_opened", repo="a/b")
-        state["sprint_risk_score"] = score
+        state["backlog_risk_score"] = score
         assert route_by_risk_score(state) == "complete"
 
     def test_the_boundary_is_inclusive(self):
         state = new_state(event_type="pr_opened", repo="a/b")
-        state["sprint_risk_score"] = ALERT_THRESHOLD
+        state["backlog_risk_score"] = ALERT_THRESHOLD
         assert route_by_risk_score(state) == "risk_alert"
 
-        state["sprint_risk_score"] = ALERT_THRESHOLD - 1
+        state["backlog_risk_score"] = ALERT_THRESHOLD - 1
         assert route_by_risk_score(state) == "complete"
 
     def test_a_missing_score_does_not_alert(self):
@@ -125,7 +125,7 @@ class TestGraphStructure:
         for expected in (
             "orchestrator",
             "pr_review",
-            "risk_analyzer",
+            "backlog_risk",
             "risk_alert",
             "doc_generator",
             "standup",
@@ -139,8 +139,8 @@ class TestPipelineExecution:
     async def test_full_pr_path_runs_and_alerts_on_high_risk(
         self, redis_client, monkeypatch
     ):
+        import agents.backlog_risk as risk
         import agents.pr_reviewer as reviewer
-        import agents.risk_analyzer as risk
         import graph.nexus_graph as g
 
         alerts = []
@@ -155,9 +155,7 @@ class TestPipelineExecution:
         async def fake_risk(repo, pr_review_risk_score):
             return {
                 "risk_score": 8,
-                "risk_summary": "Two PRs stale beyond 90 hours.",
-                "assessment": {"risk_score": 8, "summary": "Stale backlog"},
-                "previous_risk_score": 5,
+                "assessment": {"risk_score": 8, "reasons": ["Stale backlog"]},
             }
 
         class FakeAlertTool:
@@ -166,7 +164,7 @@ class TestPipelineExecution:
                 return "posted"
 
         monkeypatch.setattr(reviewer, "run_pr_review_agent", fake_review)
-        monkeypatch.setattr(risk, "run_risk_analyzer_agent", fake_risk)
+        monkeypatch.setattr(risk, "assess_backlog", fake_risk)
         monkeypatch.setattr(
             "tools.slack_tools.post_risk_alert_to_slack", FakeAlertTool()
         )
@@ -177,15 +175,15 @@ class TestPipelineExecution:
         )
 
         assert state["pr_risk_score"] == 9
-        assert state["sprint_risk_score"] == 8
+        assert state["backlog_risk_score"] == 8
         assert state["risk_alert_sent"] is True
         assert "risk_alert" in state["completed_nodes"]
         assert len(alerts) == 1
         g._graph = None
 
     async def test_low_risk_skips_the_alert_node(self, redis_client, monkeypatch):
+        import agents.backlog_risk as risk
         import agents.pr_reviewer as reviewer
-        import agents.risk_analyzer as risk
         import graph.nexus_graph as g
 
         async def fake_review(repo, pr_number, author):
@@ -194,13 +192,11 @@ class TestPipelineExecution:
         async def fake_risk(repo, pr_review_risk_score):
             return {
                 "risk_score": 3,
-                "risk_summary": "Healthy.",
                 "assessment": {},
-                "previous_risk_score": 3,
             }
 
         monkeypatch.setattr(reviewer, "run_pr_review_agent", fake_review)
-        monkeypatch.setattr(risk, "run_risk_analyzer_agent", fake_risk)
+        monkeypatch.setattr(risk, "assess_backlog", fake_risk)
         g._graph = None
 
         state = await g.run_nexus_pipeline(
@@ -242,7 +238,7 @@ class TestPipelineExecution:
         async def fake_docs(repo, pr_number):
             return {"doc_update": "## Changelog\n- Added delete endpoint"}
 
-        monkeypatch.setattr(docs, "run_doc_generator_agent", fake_docs)
+        monkeypatch.setattr(docs, "write_docs", fake_docs)
         g._graph = None
 
         state = await g.run_nexus_pipeline("pr_merged", {"repo": "a/b", "pr_number": 5})
@@ -265,56 +261,31 @@ class TestDeliveryIsTheNodesJob:
     read, and the node delivers.
     """
 
-    async def test_every_agent_gets_exactly_the_tools_it_needs(
+    async def test_only_the_reviewer_is_an_agent_and_it_cannot_send(
         self, redis_client, monkeypatch
     ):
         """
-        Pin each agent's tool list.
-
-        Two regressions in one test. First, the writing agents must not carry
-        a `post_*` tool. Second, the reviewer used to be handed the entire
-        GITHUB_TOOLS list including `get_recent_commits` and `get_open_prs` —
-        neither relevant to reviewing a single PR. Every extra tool is another
-        schema in the prompt and another way for the model to wander.
+        The reviewer chooses which files to open. Nothing else has a choice to
+        make, and nothing at all has a tool that posts.
         """
-        import agents.doc_generator as dg
-        import agents.pr_reviewer as pr
-        import agents.risk_analyzer as ra
-        import agents.standup_writer as sw
+        import agents.backlog_risk as risk
+        import agents.doc_generator as docs
+        import agents.pr_reviewer as reviewer
+        import agents.standup_writer as standup
 
-        captured: dict[str, list[str]] = {}
+        given = []
 
-        def spy(module, key):
-            def fake_build(*, name, system_prompt, tools, max_iterations=None):
-                captured[key] = [t.name for t in tools]
-                raise RuntimeError("stop — we only wanted the tool list")
+        def fake_build(*, name, system_prompt, tools, max_iterations=None):
+            given.extend(t.name for t in tools)
+            raise RuntimeError("only the tool list is of interest")
 
-            monkeypatch.setattr(module, "build_agent", fake_build)
+        monkeypatch.setattr(reviewer, "build_agent", fake_build)
+        with pytest.raises(RuntimeError):
+            await reviewer.run_pr_review_agent(repo="a/b", pr_number=1, author="x")
 
-        for module, key in [(pr, "reviewer"), (ra, "risk"), (sw, "standup"), (dg, "docs")]:
-            spy(module, key)
-
-        for coro in [
-            pr.run_pr_review_agent(repo="a/b", pr_number=1, author="x"),
-            ra.run_risk_analyzer_agent(repo="a/b"),
-            sw.run_standup_agent(repo="a/b"),
-            dg.run_doc_generator_agent(repo="a/b", pr_number=1),
-        ]:
-            with pytest.raises(RuntimeError):
-                await coro
-
-        assert captured["reviewer"] == [
-            "get_pr_metadata",
-            "get_pr_diff",
-            "get_repo_file",
-        ]
-        assert captured["risk"] == ["get_open_prs", "get_recent_commits"]
-        assert captured["standup"] == ["get_recent_commits", "get_open_prs"]
-        assert captured["docs"] == ["get_pr_diff", "get_pr_metadata", "get_repo_file"]
-
-        # Agents write text. None of them has a way to send it.
-        for key in captured:
-            assert not any(t.startswith("post_") for t in captured[key])
+        assert given == ["get_repo_file"]
+        for module in (risk, docs, standup):
+            assert not hasattr(module, "build_agent")
 
     async def test_standup_node_delivers_what_the_agent_wrote(
         self, redis_client, monkeypatch
@@ -326,7 +297,7 @@ class TestDeliveryIsTheNodesJob:
         async def fake_standup(repo):
             return {"standup_text": "*Shipped*\nInvoice lookup rewritten."}
 
-        monkeypatch.setattr(sw, "run_standup_agent", fake_standup)
+        monkeypatch.setattr(sw, "write_standup", fake_standup)
         g._graph = None
 
         state = await g.run_nexus_pipeline("schedule_standup", {"repo": "a/b"})
@@ -347,7 +318,7 @@ class TestDeliveryIsTheNodesJob:
         async def fake_docs(repo, pr_number):
             return {"doc_update": "## [2026-08-16] PR #5 — Added delete endpoint"}
 
-        monkeypatch.setattr(dg, "run_doc_generator_agent", fake_docs)
+        monkeypatch.setattr(dg, "write_docs", fake_docs)
         g._graph = None
 
         await g.run_nexus_pipeline("pr_merged", {"repo": "a/b", "pr_number": 5})
@@ -364,13 +335,13 @@ class TestDeliveryIsTheNodesJob:
         Regression: a run finished "successfully" with no review posted,
         because posting was left to the model and the model stopped early.
         """
+        import agents.backlog_risk as risk
         import agents.pr_reviewer as reviewer
-        import agents.risk_analyzer as risk
         import graph.nexus_graph as g
         from utils import events
 
         monkeypatch.setattr(reviewer, "run_pr_review_agent", _review)
-        monkeypatch.setattr(risk, "run_risk_analyzer_agent", _calm)
+        monkeypatch.setattr(risk, "assess_backlog", _calm)
         g._graph = None
 
         await g.run_nexus_pipeline("pr_opened", {"repo": "a/b", "pr_number": 1}, "job-1")
@@ -385,8 +356,8 @@ class TestDeliveryIsTheNodesJob:
         self, redis_client, monkeypatch
     ):
         """The review succeeded, a later node failed, and the job runs again."""
+        import agents.backlog_risk as risk
         import agents.pr_reviewer as reviewer
-        import agents.risk_analyzer as risk
         import graph.nexus_graph as g
         from utils import events
 
@@ -403,7 +374,7 @@ class TestDeliveryIsTheNodesJob:
             return await _calm(**kwargs)
 
         monkeypatch.setattr(reviewer, "run_pr_review_agent", counting_review)
-        monkeypatch.setattr(risk, "run_risk_analyzer_agent", fails_once)
+        monkeypatch.setattr(risk, "assess_backlog", fails_once)
         g._graph = None
 
         payload = {"repo": "a/b", "pr_number": 1}
@@ -445,7 +416,7 @@ class TestDeliveryIsTheNodesJob:
         async def produced_nothing(repo):
             return {"standup_text": "   "}
 
-        monkeypatch.setattr(sw, "run_standup_agent", produced_nothing)
+        monkeypatch.setattr(sw, "write_standup", produced_nothing)
         g._graph = None
 
         await g.run_nexus_pipeline("schedule_standup", {"repo": "a/b"})

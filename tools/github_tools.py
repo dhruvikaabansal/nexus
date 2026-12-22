@@ -31,6 +31,7 @@ Three things matter here beyond "call the GitHub API":
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from github import Auth, Github
@@ -39,6 +40,7 @@ from langchain_core.tools import tool
 from config import get_settings
 from memory.redis_store import cached
 from tools import fixtures
+from tools.scanner import ChangedFile, apply_patch_view, files_from_diff
 from utils import events, run_context
 from utils.logger import get_logger
 
@@ -98,6 +100,40 @@ def _fetch_pr_diff(
     return "\n".join(parts) if parts else "No diff available."
 
 
+def _fetch_changed_files(repo_full_name: str, pr_number: int) -> list[ChangedFile]:
+    """
+    The changed Python files as they are in the pull request, for the scanner.
+
+    Whole files rather than diff hunks, because a loop can start far above the
+    line that was added inside it.
+    """
+    repo = get_github().get_repo(repo_full_name)
+    pr = repo.get_pull(pr_number)
+    changed = []
+    for f in pr.get_files():
+        if not f.filename.endswith(".py") or f.status == "removed" or not f.patch:
+            continue
+        contents = repo.get_contents(f.filename, ref=pr.head.sha)
+        _, added = apply_patch_view(f.patch)
+        changed.append(
+            ChangedFile(
+                path=f.filename,
+                content=contents.decoded_content.decode("utf-8", errors="replace"),
+                added_lines=added,
+            )
+        )
+        if len(changed) == settings.max_scanned_files:
+            break
+    return changed
+
+
+async def get_changed_files(repo_full_name: str, pr_number: int) -> list[ChangedFile]:
+    """Not an agent tool: the reviewer's own code calls this before the model runs."""
+    if settings.demo_mode:
+        return files_from_diff(fixtures.PR_DIFF)
+    return await asyncio.to_thread(_fetch_changed_files, repo_full_name, pr_number)
+
+
 def _fetch_pr_metadata(repo_full_name: str, pr_number: int) -> str:
     repo = get_github().get_repo(repo_full_name)
     pr = repo.get_pull(pr_number)
@@ -139,18 +175,51 @@ def _fetch_recent_commits(repo_full_name: str, limit: int) -> str:
     return "\n".join(lines) if lines else "No commits found."
 
 
-def _fetch_open_prs(repo_full_name: str) -> str:
+@dataclass(frozen=True)
+class OpenPR:
+    number: int
+    title: str
+    author: str
+    age_hours: float
+    review_comments: int
+    base: str = "main"
+    draft: bool = False
+
+    def __str__(self) -> str:
+        return (
+            f"PR #{self.number}: {self.title} | Author: {self.author} "
+            f"| Age: {self.age_hours:.1f}h | Review comments: {self.review_comments} "
+            f"| Base: {self.base} | Draft: {self.draft}"
+        )
+
+
+def _fetch_open_prs(repo_full_name: str) -> list[OpenPR]:
     repo = get_github().get_repo(repo_full_name)
     now = datetime.now(timezone.utc)
-    lines = []
-    for pr in repo.get_pulls(state="open"):
-        age_hours = (now - pr.created_at).total_seconds() / 3600
-        lines.append(
-            f"PR #{pr.number}: {pr.title} | Author: {pr.user.login} "
-            f"| Age: {age_hours:.1f}h | Review comments: {pr.review_comments} "
-            f"| Base: {pr.base.ref} | Draft: {pr.draft}"
+    return [
+        OpenPR(
+            number=pr.number,
+            title=pr.title,
+            author=pr.user.login,
+            age_hours=(now - pr.created_at).total_seconds() / 3600,
+            review_comments=pr.review_comments,
+            base=pr.base.ref,
+            draft=pr.draft,
         )
-    return "\n".join(lines) if lines else "No open PRs."
+        for pr in repo.get_pulls(state="open")
+    ]
+
+
+async def list_open_prs(repo_full_name: str) -> list[OpenPR]:
+    """
+    The open pull requests as data, for the backlog score.
+
+    Unlike the tools below this one raises: a score worked out from an error
+    message would look like a healthy backlog.
+    """
+    if settings.demo_mode:
+        return [OpenPR(*row) for row in fixtures.OPEN_PRS]
+    return await asyncio.to_thread(_fetch_open_prs, repo_full_name)
 
 
 def _fetch_repo_file(repo_full_name: str, file_path: str, ref: str | None) -> str:
@@ -281,10 +350,9 @@ async def get_open_prs(repo_full_name: str) -> str:
     Args:
         repo_full_name: Repository in "owner/name" form.
     """
-    if settings.demo_mode:
-        return fixtures.OPEN_PRS
     try:
-        return await asyncio.to_thread(_fetch_open_prs, repo_full_name)
+        prs = await list_open_prs(repo_full_name)
+        return "\n".join(map(str, prs)) or "No open PRs."
     except Exception as e:
         logger.error("github_get_open_prs_failed", error=str(e))
         return f"Error fetching open PRs: {e}"

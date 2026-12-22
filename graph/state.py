@@ -24,9 +24,8 @@ class NexusState(TypedDict, total=False):
     pr_risk_score: int | None
     review_assessment: dict[str, Any] | None
 
-    # ── Risk Analyzer ─────────────────────────────────────────────────────
-    sprint_risk_score: int | None
-    risk_summary: str | None
+    # ── Review backlog ────────────────────────────────────────────────────
+    backlog_risk_score: int | None
     risk_assessment: dict[str, Any] | None
     risk_alert_sent: bool
 
@@ -59,8 +58,7 @@ def new_state(
         review_text=None,
         pr_risk_score=None,
         review_assessment=None,
-        sprint_risk_score=None,
-        risk_summary=None,
+        backlog_risk_score=None,
         risk_assessment=None,
         risk_alert_sent=False,
         doc_update=None,

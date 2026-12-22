@@ -1,7 +1,7 @@
 """
 Demo fixtures.
 
-A realistic snapshot of a repository mid-sprint: one PR that genuinely
+A realistic snapshot of a busy repository: one PR that genuinely
 deserves to be blocked (SQL injection + a hardcoded secret + an N+1 query),
 a backlog of stale PRs, and a commit history. Running Nexus in demo mode
 against this data exercises every agent and every routing branch without
@@ -80,12 +80,14 @@ Commits: 3
 Changed files: 2
 """
 
-OPEN_PRS = """PR #482: Speed up invoice lookup and add delete endpoint | Author: jordan-dev | Age: 2.0h | Review comments: 0 | Base: main | Draft: False
-PR #477: Migrate auth service to new token format | Author: priya-eng | Age: 91.4h | Review comments: 0 | Base: main | Draft: False
-PR #471: Refactor webhook retry logic | Author: sam-lead | Age: 137.2h | Review comments: 2 | Base: main | Draft: False
-PR #468: Bump dependencies for Q3 security audit | Author: dependabot | Age: 168.0h | Review comments: 0 | Base: main | Draft: False
-PR #465: WIP: new pricing engine | Author: jordan-dev | Age: 212.6h | Review comments: 1 | Base: release/2.4 | Draft: True
-"""
+# number, title, author, age in hours, review comments, base, draft
+OPEN_PRS = [
+    (482, "Speed up invoice lookup and add delete endpoint", "jordan-dev", 2.0, 0, "main", False),
+    (477, "Migrate auth service to new token format", "priya-eng", 91.4, 0, "main", False),
+    (471, "Refactor webhook retry logic", "sam-lead", 137.2, 2, "main", False),
+    (468, "Bump dependencies for Q3 security audit", "dependabot", 168.0, 0, "main", False),
+    (465, "WIP: new pricing engine", "jordan-dev", 212.6, 1, "release/2.4", True),
+]
 
 RECENT_COMMITS = f"""- [a3f91c2] Inline SQL filters in invoice lookup by jordan-dev at {_hours_ago(2.5)}
 - [7b2e884] Add delete invoice endpoint by jordan-dev at {_hours_ago(3.1)}

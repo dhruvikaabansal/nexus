@@ -188,9 +188,10 @@ class TestReport:
             if case.is_clean:
                 reviews[case.number] = "No issues found."
             else:
-                d = case.defects[0]
-                markers = " ".join(d.markers[: max(1, d.min_markers)])
-                reviews[case.number] = f"CRITICAL in {d.file}: {markers}"
+                reviews[case.number] = " ".join(
+                    f"CRITICAL in {d.file}: {' '.join(d.markers[: max(1, d.min_markers)])}"
+                    for d in case.defects
+                )
         report = self._report(reviews)
         assert report.recall == 1.0
         assert report.false_positives == 0
@@ -202,8 +203,8 @@ class TestReport:
         """
         shouty = {
             c.number: (
-                f"CRITICAL security vulnerability in {c.defects[0].file}: "
-                f"{' '.join(c.defects[0].markers)}"
+                "CRITICAL security vulnerability in "
+                + " ".join(f"{d.file} {' '.join(d.markers)}" for d in c.defects)
                 if c.defects
                 else "CRITICAL: this code has a security vulnerability."
             )

@@ -1,12 +1,12 @@
 """
-Nexus LangGraph pipeline — the multi-agent orchestration core.
+Nexus LangGraph pipeline — the orchestration core.
 
     START
       │
       ▼
   orchestrator ──[unknown event]───────────────────────────┐
       │                                                     │
-      ├──[pr_opened]──▶ pr_review ──▶ risk_analyzer         │
+      ├──[pr_opened]──▶ pr_review ──▶ backlog_risk         │
       │                                   │                 │
       │                       ┌───────────┴───────────┐     │
       │                  [score >= 7]            [score < 7]│
@@ -20,10 +20,13 @@ Nexus LangGraph pipeline — the multi-agent orchestration core.
                                                       ▼     ▼
                                                     complete ──▶ END
 
-The branch after risk_analyzer is the point of the whole design: one agent's
-output decides whether another node runs. That decision lives on a graph edge,
-not inside an agent, so the alert threshold is deterministic and unit-testable
-rather than something the model may or may not choose to do.
+pr_review is the only agent: it decides which files to open. The other steps
+fetch fixed data and call the model once, or not at all.
+
+The branch after backlog_risk is the point of the design: one step's result
+decides whether another runs. That decision lives on a graph edge, so the alert
+threshold is deterministic and unit-testable rather than something the model
+may or may not choose to do.
 """
 
 from __future__ import annotations
@@ -34,7 +37,7 @@ from langgraph.graph import END, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from pydantic import ValidationError
 
-from agents.risk_analyzer import ALERT_THRESHOLD
+from agents.backlog_risk import ALERT_THRESHOLD
 from graph.state import NexusState, new_state
 from memory.redis_store import AgentMemory, claim_once, release_claim
 from utils import events
@@ -177,39 +180,34 @@ async def pr_review_node(state: NexusState) -> NexusState:
     return state
 
 
-@traced_node("risk_analyzer")
-async def risk_analyzer_node(state: NexusState) -> NexusState:
-    from agents.risk_analyzer import run_risk_analyzer_agent
+@traced_node("backlog_risk")
+async def backlog_risk_node(state: NexusState) -> NexusState:
+    from agents.backlog_risk import assess_backlog
 
-    result = await run_risk_analyzer_agent(
+    result = await assess_backlog(
         repo=state["repo"],
         pr_review_risk_score=state.get("pr_risk_score") or 5,
     )
-    state["sprint_risk_score"] = result["risk_score"]
-    state["risk_summary"] = result["risk_summary"]
+    state["backlog_risk_score"] = result["risk_score"]
     state["risk_assessment"] = result["assessment"]
-    state["completed_nodes"] = _mark(state, "risk_analyzer")
+    state["completed_nodes"] = _mark(state, "backlog_risk")
     return state
 
 
 @traced_node("risk_alert")
 async def risk_alert_node(state: NexusState) -> NexusState:
     """
-    Only reached when sprint risk >= ALERT_THRESHOLD.
+    Only reached when backlog risk >= ALERT_THRESHOLD.
 
     The graph owns this decision rather than the agent, so "when do we page the
     team" is a line of code with a test, not a prompt instruction the model
     might ignore.
     """
-    from agents.schemas import SprintRiskAssessment, render_sprint_risk
+    from agents.schemas import BacklogRisk, render_backlog_risk
     from tools.slack_tools import post_risk_alert_to_slack
 
-    score = state.get("sprint_risk_score") or 0
-    raw = state.get("risk_assessment") or {}
-    try:
-        details = render_sprint_risk(SprintRiskAssessment(**raw))
-    except Exception:
-        details = state.get("risk_summary") or "No details available."
+    score = state.get("backlog_risk_score") or 0
+    details = render_backlog_risk(BacklogRisk(**state["risk_assessment"]))
 
     state["risk_alert_sent"] = await deliver(
         state,
@@ -235,10 +233,10 @@ async def doc_generator_node(state: NexusState) -> NexusState:
     smaller models get wrong, and nothing about sending a message needs a
     model's judgement.
     """
-    from agents.doc_generator import run_doc_generator_agent
+    from agents.doc_generator import write_docs
     from tools.slack_tools import post_docs_to_slack
 
-    result = await run_doc_generator_agent(
+    result = await write_docs(
         repo=state["repo"], pr_number=state["pr_number"]
     )
     state["doc_update"] = result["doc_update"]
@@ -262,10 +260,10 @@ async def doc_generator_node(state: NexusState) -> NexusState:
 @traced_node("standup")
 async def standup_node(state: NexusState) -> NexusState:
     """Write the standup, then deliver it. Same split as doc_generator."""
-    from agents.standup_writer import run_standup_agent
+    from agents.standup_writer import write_standup
     from tools.slack_tools import post_standup_to_slack
 
-    result = await run_standup_agent(repo=state["repo"])
+    result = await write_standup(repo=state["repo"])
     state["standup_text"] = result["standup_text"]
 
     if result["standup_text"].strip():
@@ -318,21 +316,21 @@ def route_by_event_type(state: NexusState) -> str:
 
 def route_after_pr_review(state: NexusState) -> str:
     """
-    Only analyse sprint risk if the review actually succeeded.
+    Only score the backlog if the review actually succeeded.
 
-    Without this guard a failed review still fell through to the risk
-    analyzer, which then produced a sprint score from no evidence — and, worse,
-    masked the original error behind whatever the second agent did.
+    Without this guard a failed review still fell through to the risk score,
+    which was then worked out without it, and the original error was hidden
+    behind whatever the second step did.
     """
     if state.get("error"):
         logger.info("skipping_risk_analysis", reason=state.get("failed_node"))
         return "complete"
-    return "risk_analyzer"
+    return "backlog_risk"
 
 
 def route_by_risk_score(state: NexusState) -> str:
     """
-    Alert the team only when sprint risk crosses the threshold.
+    Alert the team only when backlog risk crosses the threshold.
 
     This is the conditional edge that makes Nexus a state machine rather than
     a fixed sequence of calls.
@@ -340,7 +338,7 @@ def route_by_risk_score(state: NexusState) -> str:
     if state.get("error"):
         return "complete"
 
-    score = state.get("sprint_risk_score") or 0
+    score = state.get("backlog_risk_score") or 0
     if score >= ALERT_THRESHOLD:
         logger.info("routing_to_alert", score=score, threshold=ALERT_THRESHOLD)
         return "risk_alert"
@@ -356,7 +354,7 @@ def build_nexus_graph() -> CompiledStateGraph:
 
     graph.add_node("orchestrator", orchestrator_node)
     graph.add_node("pr_review", pr_review_node)
-    graph.add_node("risk_analyzer", risk_analyzer_node)
+    graph.add_node("backlog_risk", backlog_risk_node)
     graph.add_node("risk_alert", risk_alert_node)
     graph.add_node("doc_generator", doc_generator_node)
     graph.add_node("standup", standup_node)
@@ -378,11 +376,11 @@ def build_nexus_graph() -> CompiledStateGraph:
     graph.add_conditional_edges(
         "pr_review",
         route_after_pr_review,
-        {"risk_analyzer": "risk_analyzer", "complete": "complete"},
+        {"backlog_risk": "backlog_risk", "complete": "complete"},
     )
 
     graph.add_conditional_edges(
-        "risk_analyzer",
+        "backlog_risk",
         route_by_risk_score,
         {"risk_alert": "risk_alert", "complete": "complete"},
     )

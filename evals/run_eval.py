@@ -40,7 +40,13 @@ os.environ["DEMO_MODE"] = "true"
 # channel.
 os.environ["SLACK_BOT_TOKEN"] = ""
 
-from evals.cases import CASES, EvalCase, by_category, total_defects  # noqa: E402
+# And for Redis: database 1, so a scoring run does not fill the live dashboard
+# or write to the memory real reviews use.
+_redis = os.environ.get("REDIS_URL", "redis://localhost:6379").rstrip("/")
+if _redis.count("/") == 2:
+    os.environ["REDIS_URL"] = f"{_redis}/1"
+
+from evals.cases import BASIC_CASES, CASES, HARD_CASES, EvalCase  # noqa: E402
 from evals.scorer import Report, score_case  # noqa: E402
 
 GREEN, RED, AMBER, DIM, BOLD, RESET = (
@@ -84,7 +90,10 @@ async def review_one(case: EvalCase) -> str:
 async def main() -> int:
     parser = argparse.ArgumentParser(description="Score the reviewer against planted defects.")
     parser.add_argument("--model", help="Override GROQ_MODEL for this run")
-    parser.add_argument("--case", type=int, help="Run a single case by number")
+    parser.add_argument("--case", type=int, nargs="+", help="Run only these case numbers")
+    parser.add_argument(
+        "--set", choices=("basic", "hard", "all"), default="all", help="Which cases to run"
+    )
     parser.add_argument("--show-reviews", action="store_true", help="Print each full review")
     parser.add_argument(
         "--delay",
@@ -119,7 +128,8 @@ async def main() -> int:
         print(f"{DIM}  A scoring run must not post to a real channel.{RESET}")
         return 1
 
-    cases = [c for c in CASES if args.case is None or c.number == args.case]
+    pool = {"basic": BASIC_CASES, "hard": HARD_CASES, "all": CASES}[args.set]
+    cases = [c for c in pool if args.case is None or c.number in args.case]
     if not cases:
         print(f"{RED}No case numbered {args.case}.{RESET}")
         return 1
@@ -127,7 +137,7 @@ async def main() -> int:
     print(f"\n{BOLD}Nexus review evaluation{RESET}")
     print(f"{DIM}  model     {settings.groq_model}{RESET}")
     print(f"{DIM}  cases     {len(cases)} ({len([c for c in cases if c.is_clean])} clean){RESET}")
-    print(f"{DIM}  defects   {total_defects()} across {len(by_category())} categories{RESET}\n")
+    print(f"{DIM}  defects   {sum(len(c.defects) for c in cases)}{RESET}\n")
 
     results = []
     errors: list[tuple[int, str]] = []
