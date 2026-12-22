@@ -40,6 +40,18 @@ def build_job_id(event_type: str, payload: dict[str, Any]) -> str:
     return f"{event_type}:{payload.get('repo', '')}:{bucket}:{uuid.uuid4().hex[:6]}"
 
 
+def build_manual_job_id(event_type: str, payload: dict[str, Any]) -> str:
+    """
+    Identity for work a person asked for.
+
+    Always unique. The idempotency check exists to absorb GitHub's automatic
+    redeliveries; someone pressing the button again wants another review, and a
+    stable ID made every repeat within 24 hours a silent no-op.
+    """
+    target = f"{payload.get('repo', '')}:{payload.get('pr_number', '-')}"
+    return f"{event_type}:{target}:manual:{uuid.uuid4().hex[:8]}"
+
+
 async def enqueue_event(
     event_type: str,
     payload: dict[str, Any],

@@ -12,13 +12,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from fastapi.responses import HTMLResponse, StreamingResponse
 
+from api.auth import require_api_key
 from config import get_settings
 from utils import events
 from utils.logger import get_logger
-from workers.producer import enqueue_event, queue_depths
+from workers.producer import build_manual_job_id, enqueue_event, queue_depths
 
 router = APIRouter()
 settings = get_settings()
@@ -95,14 +96,18 @@ async def api_graph():
     return {"mermaid": render_graph_mermaid()}
 
 
-@router.post("/api/demo/reset", tags=["Dashboard"])
+@router.post(
+    "/api/demo/reset", tags=["Dashboard"], dependencies=[Depends(require_api_key)]
+)
 async def api_reset():
     """Clear the event log and outbox. The dashboard's reset button."""
     await events.clear()
     return {"status": "cleared"}
 
 
-@router.post("/api/demo/trigger", tags=["Dashboard"])
+@router.post(
+    "/api/demo/trigger", tags=["Dashboard"], dependencies=[Depends(require_api_key)]
+)
 async def api_trigger(event_type: str = "pr_opened", repo: str = "", pr_number: int = 482):
     """
     Fire a pipeline run from the dashboard.
@@ -120,5 +125,7 @@ async def api_trigger(event_type: str = "pr_opened", repo: str = "", pr_number: 
     if event_type in ("pr_opened", "pr_merged"):
         payload.update({"pr_number": pr_number, "author": "jordan-dev"})
 
-    job_id = await enqueue_event(event_type, payload)
+    job_id = await enqueue_event(
+        event_type, payload, job_id=build_manual_job_id(event_type, payload)
+    )
     return {"status": "queued", "job_id": job_id, "event_type": event_type}

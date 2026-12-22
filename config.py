@@ -19,7 +19,7 @@ class Settings(BaseSettings):
 
     # ── LLM (Groq) ────────────────────────────────────────────────────────
     groq_api_key: str = ""
-    groq_model: str = "llama-3.3-70b-versatile"
+    groq_model: str = "openai/gpt-oss-120b"
     llm_temperature: float = 0.0
 
     # Force one tool call at a time. Keeps the model from firing every tool at
@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     # ── GitHub ────────────────────────────────────────────────────────────
     github_token: str = ""
     github_webhook_secret: str = ""
+
+    # ── API access ────────────────────────────────────────────────────────
+    # Required in the X-API-Key header on every endpoint that starts work or
+    # clears state. May be left empty only in demo mode, see api/auth.py.
+    nexus_api_key: str = ""
 
     # ── Slack ─────────────────────────────────────────────────────────────
     slack_bot_token: str = ""

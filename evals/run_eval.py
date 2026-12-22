@@ -2,7 +2,7 @@
 Run the review agent against the eval corpus and report how it did.
 
     python -m evals.run_eval
-    python -m evals.run_eval --model llama-3.1-8b-instant
+    python -m evals.run_eval --model openai/gpt-oss-20b
     python -m evals.run_eval --case 1004
 
 Each case is served to the agent through the ordinary GitHub tools, with the
@@ -12,7 +12,7 @@ same model as it does in production.
 
 Token cost: roughly 4-6k tokens per case, so a full run is about 50k. On a
 free Groq tier that is half a day's allowance on the 70B model. Use
-`--model llama-3.1-8b-instant` while iterating.
+`--model openai/gpt-oss-20b` while iterating.
 """
 
 from __future__ import annotations

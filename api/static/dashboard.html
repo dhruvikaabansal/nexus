@@ -236,9 +236,25 @@ function connect() {
   src.onerror = () => { src.close(); setTimeout(connect, 3000); };
 }
 
+// Asks for the API key only when the server says it needs one, and keeps it for
+// this browser tab.
+async function post(url) {
+  const send = () => fetch(url, {
+    method: "POST",
+    headers: { "X-API-Key": sessionStorage.getItem("nexusKey") || "" },
+  });
+  let res = await send();
+  if (res.status === 401) {
+    const key = prompt("This Nexus needs its API key (NEXUS_API_KEY):");
+    if (!key) return res;
+    sessionStorage.setItem("nexusKey", key);
+    res = await send();
+  }
+  return res;
+}
+
 async function trigger(event_type, pr_number) {
-  await fetch(`/api/demo/trigger?event_type=${event_type}&pr_number=${pr_number ?? 482}`,
-              { method: "POST" });
+  await post(`/api/demo/trigger?event_type=${event_type}&pr_number=${pr_number ?? 482}`);
   refresh();
 }
 
@@ -246,7 +262,7 @@ $("bReview").onclick  = () => trigger("pr_opened", 482);
 $("bMerge").onclick   = () => trigger("pr_merged", 482);
 $("bStandup").onclick = () => trigger("schedule_standup");
 $("bReset").onclick   = async () => {
-  await fetch("/api/demo/reset", { method: "POST" });
+  await post("/api/demo/reset");
   $("log").innerHTML = '<span class="empty">No events yet.</span>';
   first = true;
   resetAgents();

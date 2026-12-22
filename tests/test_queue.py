@@ -16,7 +16,12 @@ import pytest
 
 from config import get_settings
 from workers import consumer, watchdog
-from workers.producer import build_job_id, enqueue_event, queue_depths
+from workers.producer import (
+    build_job_id,
+    build_manual_job_id,
+    enqueue_event,
+    queue_depths,
+)
 
 settings = get_settings()
 
@@ -189,6 +194,32 @@ class TestConsumer:
         assert seen["picked_up_at"] is not None
         assert abs(seen["picked_up_at"] - time.time()) < 5
 
+    async def test_stamping_does_not_overwrite_another_workers_job(
+        self, redis_client, monkeypatch
+    ):
+        """
+        Regression: the stamp was written to index 0 on the assumption that our
+        job was still at the head. A second worker popping in between put its
+        own job there, and the write destroyed it.
+        """
+        in_flight = []
+
+        async def capture(_job):
+            rows = await redis_client.lrange(settings.QUEUE_PROCESSING, 0, -1)
+            in_flight.extend(json.loads(r)["job_id"] for r in rows)
+
+        monkeypatch.setattr(consumer, "process_job", capture)
+        ours = json.dumps({"job_id": "ours", "event_type": "pr_opened", "payload": {}})
+        theirs = json.dumps({"job_id": "theirs", "event_type": "pr_opened", "payload": {}})
+        await redis_client.lpush(settings.QUEUE_PROCESSING, ours)
+        await redis_client.lpush(settings.QUEUE_PROCESSING, theirs)
+
+        await consumer.handle_one(redis_client, ours)
+
+        assert sorted(in_flight) == ["ours", "theirs"]
+        left = await redis_client.lrange(settings.QUEUE_PROCESSING, 0, -1)
+        assert [json.loads(r)["job_id"] for r in left] == ["theirs"]
+
 
 @pytest.mark.asyncio
 class TestWatchdog:
@@ -313,3 +344,9 @@ async def test_crash_recovery_end_to_end(redis_client, monkeypatch):
     recovered = json.loads(await redis_client.lindex(settings.QUEUE_MAIN, 0))
     assert recovered["payload"]["pr_number"] == 99
     assert recovered["retries"] == 1
+
+
+def test_asking_twice_by_hand_is_two_jobs():
+    payload = {"repo": "a/b", "pr_number": 7}
+    first = build_manual_job_id("pr_opened", payload)
+    assert first != build_manual_job_id("pr_opened", payload)

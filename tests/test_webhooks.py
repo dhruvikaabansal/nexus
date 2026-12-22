@@ -113,3 +113,58 @@ class TestWebhookRouting:
         response = await self._post({"action": "opened"})
         assert response.status_code == 200
         assert response.json()["status"] == "ignored"
+
+
+@pytest.mark.asyncio
+async def test_new_commits_queue_another_review(redis_client, monkeypatch):
+    monkeypatch.setattr(settings, "demo_mode", True)
+    response = await TestWebhookRouting()._post(
+        {
+            "action": "synchronize",
+            "repository": {"full_name": "a/b"},
+            "pull_request": {"number": 7, "user": {"login": "dev"}},
+        },
+        delivery="d-sync",
+    )
+    assert response.json()["event"] == "pr_opened"
+
+
+@pytest.mark.asyncio
+class TestApiKey:
+    """Everything that starts work or clears state needs the key."""
+
+    PATHS = (
+        "/trigger/review?repo=a/b&pr_number=1",
+        "/trigger/standup?repo=a/b",
+        "/api/demo/trigger",
+        "/api/demo/reset",
+    )
+
+    async def _post(self, path, key=None):
+        from httpx import ASGITransport, AsyncClient
+
+        from main import app
+
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            return await client.post(path, headers={"X-API-Key": key} if key else {})
+
+    @pytest.mark.parametrize("path", PATHS)
+    async def test_wrong_or_missing_key_is_refused(self, redis_client, monkeypatch, path):
+        monkeypatch.setattr(settings, "nexus_api_key", "right-key")
+        assert (await self._post(path)).status_code == 401
+        assert (await self._post(path, "wrong-key")).status_code == 401
+        assert (await self._post(path, "right-key")).status_code == 200
+
+    @pytest.mark.parametrize("path", PATHS)
+    async def test_live_mode_without_a_key_fails_closed(
+        self, redis_client, monkeypatch, path
+    ):
+        monkeypatch.setattr(settings, "nexus_api_key", "")
+        monkeypatch.setattr(settings, "demo_mode", False)
+        assert (await self._post(path)).status_code == 503
+
+    async def test_demo_mode_works_without_a_key(self, redis_client, monkeypatch):
+        monkeypatch.setattr(settings, "nexus_api_key", "")
+        monkeypatch.setattr(settings, "demo_mode", True)
+        assert (await self._post("/api/demo/trigger")).status_code == 200
