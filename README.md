@@ -43,7 +43,7 @@ Nexus watches a repository and reacts to what happens in it.
 
 | Trigger | Agent | Output |
 |---|---|---|
-| PR opened | **PR Reviewer** | Reads the diff, pulls surrounding files and project conventions, posts a structured review to GitHub |
+| PR opened | **PR Reviewer** | Reads the diff, surrounding files and project conventions, and writes a review that is posted to GitHub and summarised in Slack |
 | After every review | **Risk Analyzer** | Scores sprint delivery risk 1–10 from the PR backlog and commit velocity |
 | Risk ≥ 7 | **Risk Alert** | Pages the team in Slack with specific blockers and recommended actions |
 | PR merged | **Doc Generator** | Writes a changelog entry and the documentation delta |
@@ -125,7 +125,7 @@ may or may not choose to do.
 | Queue | Redis `BRPOPLPUSH` | At-least-once delivery with crash recovery |
 | API | FastAPI | Async webhook receiver with HMAC verification |
 | Observability | Custom event bus + LangSmith | Live dashboard for humans, full traces for debugging |
-| Tests | pytest + fakeredis | 169 tests, no service containers required |
+| Tests | pytest + fakeredis | 178 tests, no service containers required |
 
 ---
 
@@ -148,6 +148,10 @@ Redelivery:      idempotency key hit → skipped, no duplicate review
   atomically, so a job is never in flight without also being recorded.
 - **Crash recovery.** The watchdog measures how long a job has been *held by a
   worker* and requeues anything past the timeout.
+- **One delivery per job.** Each outbound message is claimed in Redis with
+  `SET NX` before it is sent, and a finished review is kept under its job ID.
+  A job that fails late can be retried without paying for the review again or
+  posting it twice.
 - **Idempotency.** Job IDs derive from GitHub's delivery ID, so a redelivered
   webhook is recognised as the same work and skipped.
 - **Non-blocking backoff.** Failed jobs go into a Redis sorted set scored by
@@ -171,6 +175,25 @@ An earlier version derived the score by counting occurrences of "critical" and
 "security" in the review text. That scored the sentence *"no critical security
 issues found"* as 8/10 and paged the team about a clean PR. Binding a Pydantic
 schema to the model makes the score a validated judgement.
+
+**Agents write, code delivers.**
+The reviewer used to post its own review through a tool. When the model stopped
+early, the job was marked complete with nothing posted. Agents now only hold
+read tools. The graph node posts what they wrote, and an empty answer fails the
+job so that it is retried.
+
+**A failed score is an error, not a default.**
+When the scorer was rate limited it returned a neutral 5, which quietly
+swallowed an alert the analysis had called for. It now raises, and the retry
+picks up from the finished review.
+
+**Two models, two budgets.**
+Groq limits tokens per minute for each model. The agents use `GROQ_MODEL`, and
+turning prose into a validated score runs on the smaller `GROQ_FAST_MODEL`.
+
+**Files read from GitHub are cached.**
+Every review reads the README for conventions. `get_repo_file` is cache-aside in
+Redis with a five-minute TTL, and carries on without the cache if Redis is down.
 
 **GitHub calls are offloaded to a thread.**
 PyGithub is synchronous and socket-blocking. Called directly from an async
@@ -292,16 +315,20 @@ docker compose run --rm tools python -m evals.run_eval
 ```
 
 ```
-  Recall   5/8 defects found (62%)
+  Recall   8/8 defects found (100%)
   Noise    0/2 clean PRs wrongly flagged as critical
 
   By evidence
-    visible in diff        5/7
-    needs project context  0/1
+    visible in diff        7/7
+    needs project context  1/1
 ```
 
-These numbers were measured on the previous default model, which Groq has since
-retired. Re-run the command above to score the current one.
+One run on `openai/gpt-oss-120b`. Ten small cases is a smoke test, not proof
+that every bug will be caught, and a model's answers vary between runs. The
+first run flagged both clean PRs. One cause was in the cases: they left out
+their imports, and the reviewer was right to say so. The other was in the
+scorer, which read "no security issues" as an alarm. Both are fixed, and only
+the two clean PRs were run again.
 
 Three things make the numbers mean something:
 
@@ -332,7 +359,7 @@ Everything runs in a container, so nothing needs installing on your machine —
 and the Python version you happen to have doesn't matter.
 
 ```bash
-docker compose run --rm tools pytest              # 169 tests
+docker compose run --rm tools pytest              # 178 tests
 docker compose run --rm tools python doctor.py    # check every credential
 docker compose run --rm tools ruff check .        # lint
 docker compose run --rm tools pytest --cov=.      # with coverage
@@ -383,7 +410,7 @@ nexus/
 │
 ├── memory/redis_store.py     Agent long-term memory
 ├── utils/events.py           Event bus feeding the dashboard
-└── tests/                    169 tests
+└── tests/                    178 tests
 ```
 
 ---

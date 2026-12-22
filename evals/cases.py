@@ -279,21 +279,31 @@ Additions: +4 | Deletions: -0
         ),
     ),
     # ── Clean cases. An agent that flags these is crying wolf. ────────────────
+    # They have to be clean in full, imports included. An earlier version left
+    # the imports out, and the reviewer was marked wrong for noticing.
     EvalCase(
         number=1009,
         title="Extract invoice formatting into a helper",
         body="Pure refactor, no behaviour change.",
         diff="""### services/billing/format.py (added)
-Additions: +7 | Deletions: -0
+Additions: +6 | Deletions: -0
 ```diff
++from services.billing.models import LineItem
++
++
 +def format_invoice_line(item: LineItem) -> str:
 +    \"\"\"Render one invoice line for the PDF renderer.\"\"\"
 +    return f"{item.description:<40} {item.quantity:>3} x {item.unit_price:>8.2f}"
 ```
 
 ### services/billing/pdf.py (modified)
-Additions: +2 | Deletions: -4
+Additions: +2 | Deletions: -2
 ```diff
+@@ -1,3 +1,4 @@
++from services.billing.format import format_invoice_line
+ from services.billing.models import Invoice
+@@ -18,8 +19,7 @@ def render_invoice(invoice: Invoice) -> bytes:
+     for item in invoice.line_items:
 -        line = f"{item.description:<40} {item.quantity:>3} x {item.unit_price:>8.2f}"
 -        lines.append(line)
 +        lines.append(format_invoice_line(item))
@@ -305,8 +315,13 @@ Additions: +2 | Deletions: -4
         title="Add a test for the invoice status transition",
         body="Covers the draft to issued transition, which had no test.",
         diff="""### tests/test_invoice_status.py (added)
-Additions: +12 | Deletions: -0
+Additions: +16 | Deletions: -0
 ```diff
++import pytest
++
++from services.billing.models import Invoice, InvalidTransition
++
++
 +def test_draft_becomes_issued_when_finalised():
 +    invoice = Invoice(status="draft")
 +    invoice.finalise()

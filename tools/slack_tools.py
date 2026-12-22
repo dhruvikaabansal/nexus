@@ -9,6 +9,8 @@ a Slack workspace.
 
 from __future__ import annotations
 
+import re
+
 from langchain_core.tools import tool
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
@@ -33,6 +35,18 @@ def get_slack() -> AsyncWebClient:
             raise RuntimeError("SLACK_BOT_TOKEN is not set (and DEMO_MODE is off).")
         _client = AsyncWebClient(token=settings.slack_bot_token)
     return _client
+
+
+def to_mrkdwn(text: str) -> str:
+    """
+    Convert the Markdown models write into Slack's own dialect.
+
+    Slack uses single asterisks for bold and has no headings, so a changelog
+    entry would otherwise show its raw ## and ** markers.
+    """
+    text = re.sub(r"\*\*(.+?)\*\*", r"*\1*", text)
+    text = re.sub(r"^#{1,6}\s+\*?(.+?)\*?\s*$", r"*\1*", text, flags=re.MULTILINE)
+    return re.sub(r"^(\s*)[-*]\s+", r"\1• ", text, flags=re.MULTILINE)
 
 
 DUPLICATE_NOTICE = (
@@ -69,7 +83,7 @@ async def send_slack_message(
     try:
         await get_slack().chat_postMessage(
             channel=channel or settings.slack_channel_id,
-            text=text,
+            text=to_mrkdwn(text),
         )
         return True
     except (SlackApiError, RuntimeError) as e:

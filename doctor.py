@@ -177,7 +177,7 @@ def check_groq(settings) -> None:
     if settings.groq_model in ids:
         record(PASS, f"Model available: {settings.groq_model}")
     else:
-        suggestions = [m for m in ids if "llama" in m][:5]
+        suggestions = [m for m in ids if "gpt-oss" in m or "qwen" in m][:5]
         record(
             FAIL,
             f"Model '{settings.groq_model}' is not available on your account",
@@ -214,8 +214,8 @@ def list_models(settings) -> None:
 
     print()
     print(f"  {DIM}Nexus needs a model that supports tool calling. Not all of these do —{RESET}")
-    print(f"  {DIM}Gemma and the plain text models generally do not. Llama and Qwen{RESET}")
-    print(f"  {DIM}instruct models generally do. If a model fails with 'Failed to call{RESET}")
+    print(f"  {DIM}The gpt-oss and qwen models do. Guard, whisper and speech models{RESET}")
+    print(f"  {DIM}do not. If a model fails with 'Failed to call{RESET}")
     print(f"  {DIM}a function', it does not support tools; pick another.{RESET}")
 
 

@@ -1,4 +1,5 @@
 import json
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from redis import asyncio as aioredis
@@ -30,6 +31,45 @@ async def close_redis():
     if _redis_client:
         await _redis_client.aclose()
         _redis_client = None
+
+
+async def cached(key: str, ttl: int, load: Callable[[], Awaitable[str]]) -> str:
+    """
+    Cache-aside read: try Redis, otherwise call `load` and keep the answer.
+
+    If Redis is unavailable the value is loaded as if there were no cache. If
+    `load` raises, nothing is stored, so a failure is never served twice.
+    """
+    full_key = f"nexus:cache:{key}"
+    try:
+        client = await get_redis()
+        hit = await client.get(full_key)
+    except Exception as e:
+        logger.warning("cache_unavailable", key=key, error=str(e))
+        return await load()
+
+    if hit is not None:
+        logger.info("cache_hit", key=key)
+        return hit
+
+    value = await load()
+    logger.info("cache_miss", key=key)
+    try:
+        await client.setex(full_key, ttl, value)
+    except Exception as e:
+        logger.warning("cache_write_failed", key=key, error=str(e))
+    return value
+
+
+async def claim_once(key: str, ttl: int = 86_400) -> bool:
+    """True for the first caller only. SET NX makes check-and-set one step."""
+    client = await get_redis()
+    return bool(await client.set(f"nexus:sent:{key}", "1", nx=True, ex=ttl))
+
+
+async def release_claim(key: str) -> None:
+    client = await get_redis()
+    await client.delete(f"nexus:sent:{key}")
 
 
 class AgentMemory:

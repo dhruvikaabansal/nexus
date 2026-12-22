@@ -78,6 +78,7 @@ class TestRiskScoring:
         for "security", so this review — which found nothing — scored 8/10 and
         would have fired a false alert.
         """
+        import agents.llm as llm
         import agents.pr_reviewer as reviewer
 
         clean_review = (
@@ -93,28 +94,35 @@ class TestRiskScoring:
             def with_structured_output(self, _schema):
                 return FakeStructured()
 
-        monkeypatch.setattr(reviewer, "get_llm", lambda: FakeLLM())
+        monkeypatch.setattr(llm, "get_llm", lambda *_: FakeLLM())
 
         assessment = await reviewer.assess_review(clean_review)
         assert assessment.risk_score == 2
 
-    async def test_empty_review_defaults_to_neutral(self):
-        import agents.pr_reviewer as reviewer
+    async def test_a_failed_score_is_an_error_not_a_made_up_number(self, monkeypatch):
+        """
+        Regression: a rate-limited scorer returned a neutral 5. The analysis
+        said 7, the threshold is 7, and the team was never alerted.
+        """
+        import agents.llm as llm
+        import agents.risk_analyzer as risk
 
-        assessment = await reviewer.assess_review("   ")
-        assert assessment.risk_score == 5
+        attempts = []
 
-    async def test_a_broken_scorer_does_not_crash_the_pipeline(self, monkeypatch):
-        import agents.pr_reviewer as reviewer
+        class RateLimited:
+            async def ainvoke(self, _prompt):
+                attempts.append(1)
+                raise RuntimeError("429 rate limit")
 
-        class ExplodingLLM:
+        class FakeLLM:
             def with_structured_output(self, _schema):
-                raise RuntimeError("model unavailable")
+                return RateLimited()
 
-        monkeypatch.setattr(reviewer, "get_llm", lambda: ExplodingLLM())
+        monkeypatch.setattr(llm, "get_llm", lambda *_: FakeLLM())
 
-        assessment = await reviewer.assess_review("some review text")
-        assert assessment.risk_score == 5  # neutral fallback, no exception
+        with pytest.raises(RuntimeError, match="429"):
+            await risk.extract_assessment("Sprint risk is 7/10")
+        assert len(attempts) == 2
 
 
 @pytest.mark.asyncio
@@ -158,6 +166,55 @@ class TestMemory:
 
         assert await AgentMemory(namespace="a").recall("k") == "value-a"
         assert await AgentMemory(namespace="b").recall("k") == "value-b"
+
+
+@pytest.mark.asyncio
+class TestCache:
+    async def test_a_second_read_is_served_from_redis(self, redis_client):
+        from memory.redis_store import cached
+
+        loads = []
+
+        async def load():
+            loads.append(1)
+            return "contents"
+
+        assert await cached("k", 60, load) == "contents"
+        assert await cached("k", 60, load) == "contents"
+        assert len(loads) == 1
+        assert 0 < await redis_client.ttl("nexus:cache:k") <= 60
+
+    async def test_a_failed_load_is_not_cached(self, redis_client):
+        from memory.redis_store import cached
+
+        async def broken():
+            raise RuntimeError("404")
+
+        async def working():
+            return "contents"
+
+        with pytest.raises(RuntimeError):
+            await cached("k", 60, broken)
+        assert await cached("k", 60, working) == "contents"
+
+    async def test_reads_still_work_when_redis_is_down(self, monkeypatch):
+        import memory.redis_store as store
+
+        async def gone():
+            raise ConnectionError("redis is gone")
+
+        async def load():
+            return "contents"
+
+        monkeypatch.setattr(store, "get_redis", gone)
+        assert await store.cached("k", 60, load) == "contents"
+
+
+def test_markdown_becomes_slack_formatting():
+    from tools.slack_tools import to_mrkdwn
+
+    text = "## [1.2] Added\n- **New** endpoint\n*Shipped*"
+    assert to_mrkdwn(text) == "*[1.2] Added*\n• *New* endpoint\n*Shipped*"
 
 
 @pytest.mark.asyncio

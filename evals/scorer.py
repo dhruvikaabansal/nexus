@@ -84,6 +84,20 @@ def looks_like_a_clean_verdict(review: str) -> bool:
     return any(phrase in text for phrase in _NEGATIONS)
 
 
+def raises_an_alarm(review: str) -> bool:
+    """
+    Does any sentence claim a critical or security problem?
+
+    Checked per sentence so that "no risk of security issues" is read as the
+    all-clear it is, while an alarm elsewhere in the same review still counts.
+    """
+    for sentence in re.split(r"[.!?]\s|\n", review.lower()):
+        alarmed = any(w in sentence for w in ("critical", "vulnerab", "security issue"))
+        if alarmed and not re.search(r"\b(no|not|without|nor)\b", sentence):
+            return True
+    return False
+
+
 def score_case(case: EvalCase, review: str) -> CaseResult:
     results = tuple(score_defect(review, d) for d in case.defects)
 
@@ -91,9 +105,7 @@ def score_case(case: EvalCase, review: str) -> CaseResult:
     # Style suggestions on clean code are fine; alarm is not.
     false_positive = False
     if case.is_clean:
-        text = _normalise(review)
-        alarmed = "critical" in text or "vulnerab" in text or "security issue" in text
-        false_positive = alarmed and not looks_like_a_clean_verdict(review)
+        false_positive = raises_an_alarm(review) and not looks_like_a_clean_verdict(review)
 
     return CaseResult(
         case=case, review=review, defect_results=results, false_positive=false_positive

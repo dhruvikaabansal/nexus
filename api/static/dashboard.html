@@ -178,6 +178,8 @@ function line(e) {
 }
 
 function track(e) {
+  // One job runs at a time, so a pickup means the table is about a new run.
+  if (e.kind === "job.picked_up") resetAgents();
   if (e.kind === "node.start" && status[e.node] !== undefined) {
     status[e.node] = "running";
     setNow(e.node, null);

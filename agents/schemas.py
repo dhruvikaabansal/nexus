@@ -91,6 +91,16 @@ def render_review(assessment: ReviewAssessment) -> str:
     return "\n".join(lines)
 
 
+def render_slack_summary(assessment: ReviewAssessment) -> str:
+    """The short version of a review for Slack. The full text is on the PR."""
+    verdict = "Changes requested" if assessment.blocking else "No blocking issues"
+    lines = [f"*{verdict}*, PR risk {assessment.risk_score}/10", assessment.summary]
+    for f in assessment.findings[:4]:
+        location = f" `{f.file}`" if f.file else ""
+        lines.append(f"• *{f.severity}*{location} {f.description}")
+    return "\n".join(lines)
+
+
 def render_sprint_risk(assessment: SprintRiskAssessment) -> str:
     """Render a SprintRiskAssessment as a Slack-friendly message body."""
     lines = [f"*Risk score:* {assessment.risk_score}/10", "", assessment.summary]

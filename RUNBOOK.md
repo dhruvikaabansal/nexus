@@ -131,7 +131,7 @@ cd C:\Users\abhil\Desktop\nexus
 docker compose run --rm tools pytest
 ```
 
-Expect `169 passed`. The tests need no Redis and no API key — they use a
+Expect `178 passed`. The tests need no Redis and no API key — they use a
 fake in-memory Redis and a scripted stand-in for the model.
 
 Also available in that container:

@@ -150,6 +150,21 @@ class TestAgentScaffolding:
         assert "lookup.py" in observation
         assert "API_SIGNING_KEY" in observation
 
+    async def test_an_empty_answer_is_a_failure(self, redis_client, scripted):
+        """
+        Regression: the model spent its output limit thinking and returned an
+        empty string. The job was marked complete with nothing reviewed.
+        """
+        from agents import llm as llm_module
+        from tools.github_tools import get_open_prs
+
+        scripted([], final="")
+        executor = llm_module.build_agent(
+            name="t", system_prompt="Review.", tools=[get_open_prs]
+        )
+        with pytest.raises(RuntimeError, match="without writing an answer"):
+            await llm_module.run_agent(executor, "t", {"input": "go"})
+
     async def test_agent_activity_is_published_to_the_event_bus(
         self, redis_client, scripted
     ):
@@ -348,15 +363,6 @@ class TestFullPipeline:
         settings = get_settings()
 
         async def fake_review(repo, pr_number, author):
-            from tools.github_tools import post_pr_review_comment
-
-            await post_pr_review_comment.ainvoke(
-                {
-                    "repo_full_name": repo,
-                    "pr_number": pr_number,
-                    "comment": "## Nexus Review\nCRITICAL: SQL injection in lookup.py",
-                }
-            )
             return {
                 "review_text": "CRITICAL: SQL injection",
                 "risk_score": 9,

@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import signal
+import sys
 import time
 from datetime import datetime
 
@@ -229,14 +230,18 @@ def _install_signal_handlers(loop: asyncio.AbstractEventLoop) -> None:
             pass
 
 
-async def main() -> None:
+async def main(once: bool = False) -> None:
     setup_logging()
     _install_signal_handlers(asyncio.get_running_loop())
     try:
-        await run_watchdog()
+        if once:
+            # One pass on demand, to recover a job without waiting for the timer.
+            print(await watchdog_cycle(await get_redis()))
+        else:
+            await run_watchdog()
     finally:
         await close_redis()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(main(once="--once" in sys.argv))

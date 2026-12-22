@@ -7,6 +7,8 @@ x-nexus-common: &nexus-common
   env_file: .env
   environment:
     REDIS_URL: redis://redis:6379
+    # STANDUP_HOUR is a local hour, and a container's clock is UTC without this.
+    TZ: ${TZ:-Asia/Kolkata}
   depends_on:
     redis:
       condition: service_healthy
@@ -18,7 +20,7 @@ services:
   redis:
     image: redis:7-alpine
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     command: redis-server --appendonly yes
@@ -31,9 +33,11 @@ services:
 
   nexus-api:
     <<: *nexus-common
-    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+    # An open dashboard holds a stream forever. Without a shutdown limit, a
+    # reload waits on it and the API stops answering.
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload --timeout-graceful-shutdown 2
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
       interval: 30s
@@ -44,10 +48,15 @@ services:
   nexus-worker:
     <<: *nexus-common
     command: python -m workers.consumer
+    # The image's health check asks for a web page, which this never serves.
+    healthcheck:
+      disable: true
 
   nexus-watchdog:
     <<: *nexus-common
     command: python -m workers.watchdog
+    healthcheck:
+      disable: true
 
   # Not a service — a container to run one-off commands in, so tests and the
   # preflight check work without installing Python packages on your machine.

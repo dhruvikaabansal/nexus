@@ -12,7 +12,7 @@ and cannot drift with model temperature.
 
 from __future__ import annotations
 
-from agents.llm import build_agent, get_llm, run_agent
+from agents.llm import build_agent, extract, run_agent
 from agents.schemas import SprintRiskAssessment
 from config import get_settings
 from memory.redis_store import AgentMemory
@@ -119,20 +119,6 @@ async def run_risk_analyzer_agent(repo: str, pr_review_risk_score: int = 5) -> d
 
 async def extract_assessment(analysis: str) -> SprintRiskAssessment:
     """Validate the agent's analysis into a SprintRiskAssessment."""
-    if not analysis.strip():
-        return SprintRiskAssessment(
-            risk_score=5, summary="No analysis was produced."
-        )
-
-    try:
-        structured = get_llm().with_structured_output(SprintRiskAssessment)
-        result = await structured.ainvoke(EXTRACT_PROMPT.format(analysis=analysis[:12_000]))
-        if isinstance(result, SprintRiskAssessment):
-            return result
-        return SprintRiskAssessment(**result)
-    except Exception as e:  # pragma: no cover - depends on live model
-        logger.warning("risk_extraction_failed", error=str(e))
-        return SprintRiskAssessment(
-            risk_score=5,
-            summary="Structured assessment unavailable; defaulted to moderate risk.",
-        )
+    return await extract(
+        SprintRiskAssessment, EXTRACT_PROMPT.format(analysis=analysis[:12_000])
+    )

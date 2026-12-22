@@ -32,9 +32,11 @@ from typing import Any
 
 from langgraph.graph import END, StateGraph
 from langgraph.graph.state import CompiledStateGraph
+from pydantic import ValidationError
 
 from agents.risk_analyzer import ALERT_THRESHOLD
 from graph.state import NexusState, new_state
+from memory.redis_store import AgentMemory, claim_once, release_claim
 from utils import events
 from utils.logger import get_logger
 
@@ -84,6 +86,29 @@ def traced_node(name: str):
     return decorator
 
 
+async def deliver(state: NexusState, action: str, tool, args: dict[str, Any]) -> bool:
+    """
+    Send one message, at most once per job.
+
+    A job that fails late is retried from the start, and by then its review is
+    already on the PR. The claim in Redis outlives the attempt, so the retry
+    skips what was sent. A failed send gives the claim back.
+    """
+    job_id = state.get("job_id")
+    claim = f"{job_id}:{action}"
+    if job_id and not await claim_once(claim):
+        logger.info("already_delivered", action=action, job_id=job_id)
+        return True
+
+    result = str(await tool.ainvoke(args))
+    if result.startswith(("Error", "Failed")):
+        logger.error("delivery_failed", action=action, result=result)
+        if job_id:
+            await release_claim(claim)
+        return False
+    return True
+
+
 # ─── Nodes ────────────────────────────────────────────────────────────────────
 
 
@@ -101,13 +126,50 @@ async def orchestrator_node(state: NexusState) -> NexusState:
 
 @traced_node("pr_review")
 async def pr_review_node(state: NexusState) -> NexusState:
-    from agents.pr_reviewer import run_pr_review_agent
+    """
+    Review the PR, then deliver the review.
 
-    result = await run_pr_review_agent(
-        repo=state["repo"],
-        pr_number=state["pr_number"],
-        author=state.get("pr_author") or "unknown",
+    The finished review is kept for an hour under the job ID. If a later node
+    fails, the retry picks it up instead of paying for the same review again.
+    """
+    from agents.pr_reviewer import run_pr_review_agent
+    from agents.schemas import ReviewAssessment, render_slack_summary
+    from tools.github_tools import post_pr_review_comment
+    from tools.slack_tools import post_review_to_slack
+
+    repo, pr_number, job_id = state["repo"], state["pr_number"], state.get("job_id")
+    checkpoint = AgentMemory(namespace="checkpoint:pr_review")
+    result = await checkpoint.recall(job_id) if job_id else None
+    if result is None:
+        result = await run_pr_review_agent(
+            repo=repo,
+            pr_number=pr_number,
+            author=state.get("pr_author") or "unknown",
+        )
+        if job_id:
+            await checkpoint.save(job_id, result, ttl=3600)
+
+    # A review nobody can see is a failed job. Slack is only the notification,
+    # so losing that is logged and the pipeline carries on.
+    if not await deliver(
+        state,
+        "github_review",
+        post_pr_review_comment,
+        {"repo_full_name": repo, "pr_number": pr_number, "comment": result["review_text"]},
+    ):
+        raise RuntimeError(f"Could not post the review on {repo} PR #{pr_number}")
+
+    try:
+        summary = render_slack_summary(ReviewAssessment(**result["assessment"]))
+    except ValidationError:
+        summary = f"Review posted. PR risk {result['risk_score']}/10."
+    await deliver(
+        state,
+        "slack_review",
+        post_review_to_slack,
+        {"repo": repo, "pr_number": pr_number, "review": summary},
     )
+
     state["review_text"] = result["review_text"]
     state["pr_risk_score"] = result["risk_score"]
     state["review_assessment"] = result["assessment"]
@@ -149,12 +211,16 @@ async def risk_alert_node(state: NexusState) -> NexusState:
     except Exception:
         details = state.get("risk_summary") or "No details available."
 
-    await post_risk_alert_to_slack.ainvoke(
-        {"repo": state["repo"], "risk_score": score, "details": details}
+    state["risk_alert_sent"] = await deliver(
+        state,
+        "risk_alert",
+        post_risk_alert_to_slack,
+        {"repo": state["repo"], "risk_score": score, "details": details},
     )
-    state["risk_alert_sent"] = True
     state["completed_nodes"] = _mark(state, "risk_alert")
-    logger.info("risk_alert_sent", repo=state["repo"], score=score)
+    logger.info(
+        "risk_alert", repo=state["repo"], score=score, sent=state["risk_alert_sent"]
+    )
     return state
 
 
@@ -178,12 +244,15 @@ async def doc_generator_node(state: NexusState) -> NexusState:
     state["doc_update"] = result["doc_update"]
 
     if result["doc_update"].strip():
-        await post_docs_to_slack.ainvoke(
+        await deliver(
+            state,
+            "docs",
+            post_docs_to_slack,
             {
                 "repo": state["repo"],
                 "pr_number": state["pr_number"],
                 "docs": result["doc_update"],
-            }
+            },
         )
 
     state["completed_nodes"] = _mark(state, "doc_generator")
@@ -200,8 +269,11 @@ async def standup_node(state: NexusState) -> NexusState:
     state["standup_text"] = result["standup_text"]
 
     if result["standup_text"].strip():
-        await post_standup_to_slack.ainvoke(
-            {"repo": state["repo"], "standup": result["standup_text"]}
+        await deliver(
+            state,
+            "standup",
+            post_standup_to_slack,
+            {"repo": state["repo"], "standup": result["standup_text"]},
         )
 
     state["completed_nodes"] = _mark(state, "standup")

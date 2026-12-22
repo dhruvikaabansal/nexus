@@ -20,7 +20,21 @@ class Settings(BaseSettings):
     # ── LLM (Groq) ────────────────────────────────────────────────────────
     groq_api_key: str = ""
     groq_model: str = "openai/gpt-oss-120b"
+    # Smaller model for turning finished prose into a validated score. Groq
+    # rate limits are per model, so splitting the work also doubles the budget.
+    groq_fast_model: str = "openai/gpt-oss-20b"
     llm_temperature: float = 0.0
+
+    # The gpt-oss models think before they answer, and the thinking is billed
+    # against the same output limit as the answer. Unset, the provider default
+    # let a review spend its whole allowance thinking and return an empty
+    # string. Blank reasoning_effort for a model that rejects the parameter.
+    reasoning_effort: str = "low"
+    llm_max_tokens: int = 2500
+
+    # The client waits for the time Groq asks for between attempts. Free-tier
+    # limits are per minute, so a few patient retries ride out most of them.
+    llm_max_retries: int = 6
 
     # Force one tool call at a time. Keeps the model from firing every tool at
     # once and then repeating the whole batch because it never saw the results.
@@ -86,6 +100,10 @@ class Settings(BaseSettings):
     # agent's scratchpad and is re-sent on each subsequent turn, so this
     # multiplies across the whole run — it is the main lever on token cost.
     max_diff_chars: int = 12_000
+
+    # How long a file read from GitHub may be reused. Every review re-reads the
+    # README for conventions; five minutes of staleness is an acceptable price.
+    file_cache_ttl_seconds: int = 300
     watchdog_interval_seconds: int = 60
     processing_timeout_seconds: int = 300
     retry_base_delay_seconds: int = 60

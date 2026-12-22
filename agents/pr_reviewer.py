@@ -4,7 +4,7 @@ PR Review Agent — the core of Nexus.
 Flow:
   1. Recall what this developer has got wrong before (Redis long-term memory).
   2. Run a tool-calling agent that pulls the diff, reads surrounding files and
-     project conventions, then posts a review to GitHub and a summary to Slack.
+     project conventions, and writes the review. The graph node delivers it.
   3. Convert the free-text review into a validated ReviewAssessment via
      structured output, so the risk score is a real judgement rather than a
      keyword count.
@@ -13,7 +13,7 @@ Flow:
 
 from __future__ import annotations
 
-from agents.llm import build_agent, get_llm, run_agent
+from agents.llm import build_agent, extract, run_agent
 from agents.schemas import ReviewAssessment
 from config import get_settings
 from memory.redis_store import AgentMemory
@@ -21,9 +21,7 @@ from tools.github_tools import (
     get_pr_diff,
     get_pr_metadata,
     get_repo_file,
-    post_pr_review_comment,
 )
-from tools.slack_tools import post_review_to_slack
 from utils.logger import get_logger
 
 settings = get_settings()
@@ -36,11 +34,12 @@ SYSTEM_PROMPT = """You are Nexus PR Reviewer, a senior engineer doing code revie
 Work in this order:
 1. Call get_pr_metadata to understand what the change is meant to do.
 2. Call get_pr_diff to see what actually changed.
-3. When the diff alone is not enough, call get_repo_file — read the
-   surrounding code, and read README.md to learn the project's conventions.
-   A change that violates a documented convention is a real finding.
-4. Call post_pr_review_comment exactly once with your complete review.
-5. Call post_review_to_slack once with a two-line summary.
+3. Call get_repo_file on README.md to learn the project's conventions. A
+   change that violates a documented convention is a real finding.
+4. When the diff alone is not enough, call get_repo_file on the surrounding
+   code.
+5. Write the complete review as your final answer. Do not call any tool to
+   send it. Posting is handled for you.
 
 What to look for, in priority order:
 - Security: injection, hardcoded secrets, missing authentication, unsafe
@@ -54,6 +53,7 @@ What to look for, in priority order:
 Rules:
 - Cite the exact file for every finding. Never invent a line number you have
   not seen in the diff.
+- Never describe a file, policy or convention you have not read in this review.
 - Explain why it is a problem and how to fix it. "This is bad" is useless.
 - If the code is fine, say so plainly. Do not manufacture findings.
 - Note genuine improvements — reviews people ignore are reviews that only complain.
@@ -64,9 +64,9 @@ This developer's history on previous PRs:
 If a finding repeats a past mistake, say so explicitly — that pattern is the
 most useful thing you can tell them.
 
-Format the GitHub comment as Markdown with these sections: Summary,
+Format the review as Markdown with these sections: Summary,
 Findings (numbered, each tagged CRITICAL / WARNING / SUGGESTION), What's Good,
-and Action Required.
+and Action Required. Keep it under 500 words.
 """
 
 ASSESS_PROMPT = """Read this code review and extract a structured assessment.
@@ -107,13 +107,8 @@ async def run_pr_review_agent(repo: str, pr_number: int, author: str) -> dict:
         # neither of which has anything to do with reviewing one pull request.
         # Every extra tool is another schema in the prompt and another way for
         # the model to wander off, so the list is scoped deliberately.
-        tools=[
-            get_pr_metadata,
-            get_pr_diff,
-            get_repo_file,
-            post_pr_review_comment,
-            post_review_to_slack,
-        ],
+        # Read tools only. The node handles delivery, see standup_writer.py.
+        tools=[get_pr_metadata, get_pr_diff, get_repo_file],
     )
 
     review_text = await run_agent(
@@ -123,8 +118,7 @@ async def run_pr_review_agent(repo: str, pr_number: int, author: str) -> dict:
             "input": (
                 f"Review pull request #{pr_number} in the repository {repo}. "
                 f"The author is {author}. Fetch the metadata and diff, read any "
-                f"surrounding code you need, then post your review to GitHub and "
-                f"a summary to Slack."
+                f"surrounding code you need, then write your review."
             ),
             "developer_history": history_text,
         },
@@ -158,24 +152,7 @@ async def run_pr_review_agent(repo: str, pr_number: int, author: str) -> dict:
 
 
 async def assess_review(review_text: str) -> ReviewAssessment:
-    """
-    Turn review prose into a validated ReviewAssessment.
-
-    Falls back to a neutral score if the model returns something unusable —
-    a broken scorer must not take down the pipeline.
-    """
-    if not review_text.strip():
-        return ReviewAssessment(risk_score=5, summary="No review was produced.")
-
-    try:
-        structured = get_llm().with_structured_output(ReviewAssessment)
-        result = await structured.ainvoke(ASSESS_PROMPT.format(review=review_text[:12_000]))
-        if isinstance(result, ReviewAssessment):
-            return result
-        return ReviewAssessment(**result)
-    except Exception as e:  # pragma: no cover - depends on live model
-        logger.warning("review_assessment_failed", error=str(e))
-        return ReviewAssessment(
-            risk_score=5,
-            summary="Structured assessment unavailable; defaulted to moderate risk.",
-        )
+    """Turn review prose into a validated ReviewAssessment."""
+    return await extract(
+        ReviewAssessment, ASSESS_PROMPT.format(review=review_text[:12_000])
+    )

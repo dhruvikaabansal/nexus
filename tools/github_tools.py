@@ -37,6 +37,7 @@ from github import Auth, Github
 from langchain_core.tools import tool
 
 from config import get_settings
+from memory.redis_store import cached
 from tools import fixtures
 from utils import events, run_context
 from utils.logger import get_logger
@@ -305,8 +306,12 @@ async def get_repo_file(repo_full_name: str, file_path: str, ref: str = "") -> s
     if settings.demo_mode:
         return fixtures.get_fixture_file(file_path)
     try:
-        return await asyncio.to_thread(
-            _fetch_repo_file, repo_full_name, file_path, ref or None
+        return await cached(
+            f"file:{repo_full_name}:{ref or 'default'}:{file_path}",
+            settings.file_cache_ttl_seconds,
+            lambda: asyncio.to_thread(
+                _fetch_repo_file, repo_full_name, file_path, ref or None
+            ),
         )
     except Exception as e:
         logger.error("github_get_file_failed", file=file_path, error=str(e))

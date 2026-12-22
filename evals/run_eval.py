@@ -21,6 +21,7 @@ import argparse
 import asyncio
 import os
 import sys
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -75,7 +76,7 @@ async def review_one(case: EvalCase) -> str:
 
     install_case(case)
     result = await run_pr_review_agent(
-        repo="acme/payments-api", pr_number=case.number, author="eval-bot"
+        repo="acme/payments-api", pr_number=case.number, author=f"eval-{uuid.uuid4().hex[:8]}"
     )
     return result["review_text"] or ""
 

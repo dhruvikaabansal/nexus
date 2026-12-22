@@ -19,6 +19,25 @@ from graph.nexus_graph import (
 from graph.state import new_state
 
 
+async def _review(repo, pr_number, author):
+    return {
+        "review_text": "Full review of lookup.py",
+        "risk_score": 9,
+        "assessment": {
+            "risk_score": 9,
+            "summary": "Injection risk.",
+            "blocking": True,
+            "findings": [
+                {"severity": "CRITICAL", "file": "lookup.py", "description": "SQL injection"}
+            ],
+        },
+    }
+
+
+async def _calm(repo, pr_review_risk_score):
+    return {"risk_score": 3, "risk_summary": "Healthy.", "assessment": {}}
+
+
 class TestEventRouting:
     @pytest.mark.parametrize(
         "event,expected",
@@ -288,15 +307,13 @@ class TestDeliveryIsTheNodesJob:
             "get_pr_metadata",
             "get_pr_diff",
             "get_repo_file",
-            "post_pr_review_comment",
-            "post_review_to_slack",
         ]
         assert captured["risk"] == ["get_open_prs", "get_recent_commits"]
         assert captured["standup"] == ["get_recent_commits", "get_open_prs"]
         assert captured["docs"] == ["get_pr_diff", "get_pr_metadata", "get_repo_file"]
 
-        # The agents that only write text must have no way to send it.
-        for key in ("risk", "standup", "docs"):
+        # Agents write text. None of them has a way to send it.
+        for key in captured:
             assert not any(t.startswith("post_") for t in captured[key])
 
     async def test_standup_node_delivers_what_the_agent_wrote(
@@ -338,6 +355,85 @@ class TestDeliveryIsTheNodesJob:
         sent = [m for m in await events.outbox() if m["channel"] == "slack"]
         assert len(sent) == 1
         assert "delete endpoint" in sent[0]["body"]
+        g._graph = None
+
+    async def test_review_node_delivers_what_the_agent_wrote(
+        self, redis_client, monkeypatch
+    ):
+        """
+        Regression: a run finished "successfully" with no review posted,
+        because posting was left to the model and the model stopped early.
+        """
+        import agents.pr_reviewer as reviewer
+        import agents.risk_analyzer as risk
+        import graph.nexus_graph as g
+        from utils import events
+
+        monkeypatch.setattr(reviewer, "run_pr_review_agent", _review)
+        monkeypatch.setattr(risk, "run_risk_analyzer_agent", _calm)
+        g._graph = None
+
+        await g.run_nexus_pipeline("pr_opened", {"repo": "a/b", "pr_number": 1}, "job-1")
+
+        sent = {m["channel"]: m["body"] for m in await events.outbox()}
+        assert sent["github"] == "Full review of lookup.py"
+        assert "Changes requested" in sent["slack"]
+        assert "lookup.py" in sent["slack"]
+        g._graph = None
+
+    async def test_a_retry_neither_repeats_nor_reposts_the_review(
+        self, redis_client, monkeypatch
+    ):
+        """The review succeeded, a later node failed, and the job runs again."""
+        import agents.pr_reviewer as reviewer
+        import agents.risk_analyzer as risk
+        import graph.nexus_graph as g
+        from utils import events
+
+        reviews, risks = [], []
+
+        async def counting_review(**kwargs):
+            reviews.append(1)
+            return await _review(**kwargs)
+
+        async def fails_once(**kwargs):
+            risks.append(1)
+            if len(risks) == 1:
+                raise RuntimeError("429 rate limit")
+            return await _calm(**kwargs)
+
+        monkeypatch.setattr(reviewer, "run_pr_review_agent", counting_review)
+        monkeypatch.setattr(risk, "run_risk_analyzer_agent", fails_once)
+        g._graph = None
+
+        payload = {"repo": "a/b", "pr_number": 1}
+        with pytest.raises(RuntimeError, match="429"):
+            await g.run_nexus_pipeline("pr_opened", payload, "job-1")
+        await g.run_nexus_pipeline("pr_opened", payload, "job-1")
+
+        assert len(reviews) == 1
+        channels = [m["channel"] for m in await events.outbox()]
+        assert sorted(channels) == ["github", "slack"]
+        g._graph = None
+
+    async def test_a_review_that_cannot_be_posted_fails_the_job(
+        self, redis_client, monkeypatch
+    ):
+        """And the claim is returned, so the retry is allowed to post it."""
+        import agents.pr_reviewer as reviewer
+        import graph.nexus_graph as g
+
+        class Broken:
+            async def ainvoke(self, _args):
+                return "Error posting comment: 403"
+
+        monkeypatch.setattr(reviewer, "run_pr_review_agent", _review)
+        monkeypatch.setattr("tools.github_tools.post_pr_review_comment", Broken())
+        g._graph = None
+
+        with pytest.raises(RuntimeError, match="Could not post"):
+            await g.run_nexus_pipeline("pr_opened", {"repo": "a/b", "pr_number": 1}, "job-1")
+        assert await redis_client.keys("nexus:sent:*") == []
         g._graph = None
 
     async def test_empty_output_is_not_delivered(self, redis_client, monkeypatch):

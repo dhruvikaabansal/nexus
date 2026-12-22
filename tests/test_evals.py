@@ -135,6 +135,18 @@ class TestFalsePositives:
         )
         assert result.false_positive is True
 
+    def test_ruling_out_security_issues_is_not_a_false_positive(self):
+        """Regression: a calm review was marked as alarm for these words."""
+        review = (
+            "WARNING: check the import.\n"
+            "There is no risk of introducing regressions or security issues."
+        )
+        assert score_case(clean_cases()[0], review).false_positive is False
+
+    def test_an_alarm_still_counts_next_to_a_negated_one(self):
+        review = "No security issues in the test. CRITICAL: this will crash."
+        assert score_case(clean_cases()[0], review).false_positive is True
+
     def test_saying_no_critical_issues_is_not_a_false_positive(self):
         """
         The exact phrasing that broke the original keyword risk scorer. A

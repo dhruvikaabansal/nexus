@@ -19,7 +19,7 @@ longer has to be coaxed into emitting a fragile text format.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, TypeVar
 
 from langchain.agents import AgentExecutor, create_tool_calling_agent
 from langchain_core.callbacks import AsyncCallbackHandler
@@ -27,6 +27,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.tools import BaseTool
 from langchain_groq import ChatGroq
+from pydantic import BaseModel
 
 from config import get_settings
 from utils import events, run_context
@@ -35,28 +36,61 @@ from utils.logger import get_logger
 settings = get_settings()
 logger = get_logger(__name__)
 
-_llm: ChatGroq | None = None
+Schema = TypeVar("Schema", bound=BaseModel)
+
+_llms: dict[str, ChatGroq] = {}
 
 
-def get_llm() -> ChatGroq:
+def get_llm(model: str | None = None) -> ChatGroq:
     """
-    Shared Groq client.
+    Shared Groq client, one per model.
 
     Cached because instantiating a client per agent run leaks connections
     under load, and every agent uses identical settings.
     """
-    global _llm
-    if _llm is None:
+    model = model or settings.groq_model
+    if model not in _llms:
         if not settings.groq_api_key:
             raise RuntimeError(
                 "GROQ_API_KEY is not set. Copy .env.example to .env and fill it in."
             )
-        _llm = ChatGroq(
-            model=settings.groq_model,
+        extra = (
+            {"reasoning_effort": settings.reasoning_effort}
+            if settings.reasoning_effort
+            else {}
+        )
+        _llms[model] = ChatGroq(
+            model=model,
             api_key=settings.groq_api_key,
             temperature=settings.llm_temperature,
+            max_tokens=settings.llm_max_tokens,
+            max_retries=settings.llm_max_retries,
+            model_kwargs=extra,
         )
-    return _llm
+    return _llms[model]
+
+
+async def extract(schema: type[Schema], prompt: str) -> Schema:
+    """
+    Turn finished prose into a validated `schema` instance.
+
+    Runs on the smaller model: the judgement has been made, this only reshapes
+    it. One extra attempt covers a malformed reply. After that it raises, so
+    the job is retried. Inventing a middling score here once hid a rate limit
+    and swallowed a risk alert.
+    """
+    structured = get_llm(settings.groq_fast_model).with_structured_output(schema)
+    for attempt in (1, 2):
+        try:
+            result = await structured.ainvoke(prompt)
+            return result if isinstance(result, schema) else schema(**result)
+        except Exception as e:
+            logger.warning(
+                "extraction_failed", schema=schema.__name__, attempt=attempt, error=str(e)
+            )
+            if attempt == 2:
+                raise
+    raise AssertionError("unreachable")
 
 
 class SequentialToolCalling:
@@ -191,7 +225,9 @@ async def run_agent(executor: AgentExecutor, agent_name: str, payload: dict) -> 
     interesting thing an agent does, would go unrecorded and the dashboard
     would show nothing between "started" and "finished".
 
-    Returns the agent's text output (empty string if it produced none).
+    Returns the agent's text output. Raises if there is none: every agent here
+    is asked for a written answer, so an empty one is a failure to be retried,
+    not a result to be passed on.
     """
     token = run_context.begin_run()
     try:
@@ -215,4 +251,6 @@ async def run_agent(executor: AgentExecutor, agent_name: str, payload: dict) -> 
         output=str(output)[:4000],
     )
     logger.info("agent_finished", agent=agent_name, tool_calls=steps)
+    if not str(output).strip():
+        raise RuntimeError(f"{agent_name} finished without writing an answer")
     return str(output)
