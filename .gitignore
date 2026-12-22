@@ -4,6 +4,8 @@
 
 # Personal working notes — not part of the project
 PORTFOLIO_NOTES.md
+INTERVIEW_PREP.md
+PROJECT_WALKTHROUGH.md
 
 __pycache__/
 *.py[cod]

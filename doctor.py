@@ -185,6 +185,40 @@ def check_groq(settings) -> None:
         )
 
 
+def list_models(settings) -> None:
+    """
+    Print every model this Groq account can use.
+
+    Rate limits are per model, so when one is exhausted another is usually
+    still available. Model IDs change often enough that hardcoding a list in
+    the docs goes stale — ask the API instead.
+    """
+    import httpx
+
+    header("Available models")
+    try:
+        r = httpx.get(
+            "https://api.groq.com/openai/v1/models",
+            headers={"Authorization": f"Bearer {settings.groq_api_key}"},
+            timeout=20,
+        )
+        r.raise_for_status()
+    except Exception as e:
+        record(FAIL, "Could not fetch the model list", str(e)[:200])
+        return
+
+    ids = sorted(m["id"] for m in r.json().get("data", []))
+    for model_id in ids:
+        marker = "  <- current" if model_id == settings.groq_model else ""
+        print(f"    {model_id}{DIM}{marker}{RESET}")
+
+    print()
+    print(f"  {DIM}Nexus needs a model that supports tool calling. Not all of these do —{RESET}")
+    print(f"  {DIM}Gemma and the plain text models generally do not. Llama and Qwen{RESET}")
+    print(f"  {DIM}instruct models generally do. If a model fails with 'Failed to call{RESET}")
+    print(f"  {DIM}a function', it does not support tools; pick another.{RESET}")
+
+
 def check_github(settings) -> None:
     header("GitHub")
     if settings.demo_mode:
@@ -388,6 +422,11 @@ def check_slack(settings) -> None:
 async def main() -> int:
     parser = argparse.ArgumentParser(description="Check every credential before running.")
     parser.add_argument(
+        "--models",
+        action="store_true",
+        help="List every model this Groq account can use, then exit.",
+    )
+    parser.add_argument(
         "--send-test",
         action="store_true",
         help="Actually post a message to Slack. Everything else is read-only.",
@@ -396,6 +435,13 @@ async def main() -> int:
 
     print(f"\n{BOLD}Nexus preflight{RESET}")
     print(f"{DIM}Checking every credential before you waste time on a run.{RESET}")
+
+    if args.models:
+        from config import get_settings
+
+        list_models(get_settings())
+        print()
+        return 0
 
     if not check_env_file():
         print(f"\n{RED}Stopped: no .env to check.{RESET}\n")

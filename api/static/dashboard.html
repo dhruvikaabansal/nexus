@@ -21,14 +21,26 @@
   h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em;
        color: #555; margin: 0 0 8px; font-weight: 600; }
 
-  table.queues { border-collapse: collapse; margin-bottom: 22px; background: #fff; }
-  table.queues th, table.queues td { border: 1px solid #d0d0d0; padding: 6px 16px; text-align: left; }
-  table.queues th { background: #f0f0f0; font-weight: 600; font-size: 13px; }
-  table.queues td { font-variant-numeric: tabular-nums; font-size: 15px; }
+  #now { border: 1px solid #d0d0d0; background: #fff; padding: 10px 14px;
+         margin-bottom: 22px; font-size: 15px; }
+  #now .idle { color: #888; }
+  #now strong { font-weight: 600; }
+  #now .step { color: #555; font-family: ui-monospace, Consolas, monospace; font-size: 13.5px; }
+
+  .grid { display: flex; gap: 18px; align-items: flex-start; margin-bottom: 22px; }
+  table.t { border-collapse: collapse; background: #fff; }
+  table.t th, table.t td { border: 1px solid #d0d0d0; padding: 6px 14px; text-align: left; }
+  table.t th { background: #f0f0f0; font-weight: 600; font-size: 13px; }
+  table.t td { font-size: 14px; }
+  table.t td.n { font-variant-numeric: tabular-nums; }
+  tr.running td { background: #fffbe6; font-weight: 600; }
+  tr.done td { color: #444; }
+  tr.idle td { color: #999; }
+  tr.failed td { background: #fdecea; color: #b00020; }
 
   .cols { display: flex; gap: 18px; align-items: stretch; }
   .col { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-  .panel { border: 1px solid #d0d0d0; background: #fff; height: 480px;
+  .panel { border: 1px solid #d0d0d0; background: #fff; height: 440px;
            overflow-y: auto; padding: 10px 12px; }
 
   #log { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; line-height: 1.7; }
@@ -59,16 +71,26 @@
   </div>
 </header>
 
-<h2>Queues</h2>
-<table class="queues">
-  <tr>
-    <th>Main</th><th>Processing</th><th>Delayed</th><th>Dead letter</th><th>Tool calls</th>
-  </tr>
-  <tr>
-    <td id="qMain">0</td><td id="qProc">0</td><td id="qDelay">0</td>
-    <td id="qDlq">0</td><td id="qTools">0</td>
-  </tr>
-</table>
+<div id="now"><span class="idle">Idle</span></div>
+
+<div class="grid">
+  <div>
+    <h2>Agents</h2>
+    <table class="t" id="agents">
+      <tr><th>Agent</th><th>Status</th><th>Tool calls</th></tr>
+    </table>
+  </div>
+  <div>
+    <h2>Queues</h2>
+    <table class="t">
+      <tr><th>Main</th><th>Processing</th><th>Delayed</th><th>Dead letter</th></tr>
+      <tr>
+        <td class="n" id="qMain">0</td><td class="n" id="qProc">0</td>
+        <td class="n" id="qDelay">0</td><td class="n" id="qDlq">0</td>
+      </tr>
+    </table>
+  </div>
+</div>
 
 <div class="cols">
   <div class="col">
@@ -84,7 +106,49 @@
 </div>
 <script>
 const $ = id => document.getElementById(id);
-let tools = 0, first = true;
+
+// Graph order. The table doubles as a picture of the pipeline.
+const AGENTS = [
+  ["orchestrator",  "Orchestrator"],
+  ["pr_review",     "PR Reviewer"],
+  ["risk_analyzer", "Risk Analyzer"],
+  ["risk_alert",    "Risk Alert"],
+  ["doc_generator", "Doc Generator"],
+  ["standup",       "Standup Writer"],
+];
+
+// tool.call events carry the agent's name, node events carry the node's.
+const AGENT_TO_NODE = {
+  pr_reviewer: "pr_review", risk_analyzer: "risk_analyzer",
+  standup_writer: "standup", doc_generator: "doc_generator",
+};
+
+let status = {}, toolCounts = {}, first = true;
+
+function resetAgents() {
+  status = {}; toolCounts = {};
+  AGENTS.forEach(([k]) => { status[k] = "idle"; toolCounts[k] = 0; });
+  drawAgents();
+  $("now").innerHTML = '<span class="idle">Idle</span>';
+}
+
+function drawAgents() {
+  $("agents").innerHTML =
+    "<tr><th>Agent</th><th>Status</th><th>Tool calls</th></tr>" +
+    AGENTS.map(([key, label]) => {
+      const s = status[key] || "idle";
+      const shown = { idle: "—", running: "running", done: "done", failed: "failed" }[s];
+      const calls = toolCounts[key] ? toolCounts[key] : "";
+      return `<tr class="${s}"><td>${label}</td><td>${shown}</td><td class="n">${calls}</td></tr>`;
+    }).join("");
+}
+
+function setNow(nodeKey, step) {
+  if (!nodeKey) { $("now").innerHTML = '<span class="idle">Idle</span>'; return; }
+  const label = (AGENTS.find(([k]) => k === nodeKey) || [null, nodeKey])[1];
+  $("now").innerHTML = `Running: <strong>${esc(label)}</strong>` +
+    (step ? ` <span class="step">&rarr; ${esc(step)}</span>` : "");
+}
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>]/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;" }[c]));
@@ -113,9 +177,27 @@ function line(e) {
   }
 }
 
+function track(e) {
+  if (e.kind === "node.start" && status[e.node] !== undefined) {
+    status[e.node] = "running";
+    setNow(e.node, null);
+    drawAgents();
+  }
+  if (e.kind === "node.end" && status[e.node] !== undefined) {
+    status[e.node] = e.ok ? "done" : "failed";
+    drawAgents();
+  }
+  if (e.kind === "tool.call") {
+    const node = AGENT_TO_NODE[e.agent];
+    if (node) { toolCounts[node] = (toolCounts[node] || 0) + 1; drawAgents(); }
+    setNow(node || null, e.tool);
+  }
+  if (e.kind === "job.completed" || e.kind === "job.failed") setNow(null);
+}
+
 function render(e) {
   if (first) { $("log").innerHTML = ""; first = false; }
-  if (e.kind === "tool.call") $("qTools").textContent = ++tools;
+  track(e);
 
   const [cls, text] = line(e);
   const div = document.createElement("div");
@@ -166,10 +248,12 @@ $("bStandup").onclick = () => trigger("schedule_standup");
 $("bReset").onclick   = async () => {
   await fetch("/api/demo/reset", { method: "POST" });
   $("log").innerHTML = '<span class="empty">No events yet.</span>';
-  first = true; tools = 0; $("qTools").textContent = "0";
+  first = true;
+  resetAgents();
   refresh();
 };
 
+resetAgents();
 connect();
 refresh();
 setInterval(refresh, 2000);
